@@ -1,0 +1,49 @@
+<#
+.SYNOPSIS
+  Turns a normally-installed MetaTrader terminal into a reusable "template" that the agent clones for every account.
+
+.EXAMPLE
+  .\prepare_terminal_template.ps1 -Platform MT5 -Broker exness -SourceDir "C:\Program Files\MetaTrader 5 EXNESS"
+  .\prepare_terminal_template.ps1 -Platform MT5 -Broker deriv  -SourceDir "C:\Program Files\Deriv MT5"
+  .\prepare_terminal_template.ps1 -Platform MT4 -Broker exness -SourceDir "C:\Program Files (x86)\MetaTrader 4 EXNESS"
+
+  Install the broker's own terminal once (download it from the broker), close it, then run this script. The broker's
+  terminal already knows the broker's servers; MT4 in particular needs the broker-specific build.
+#>
+param(
+  [Parameter(Mandatory = $true)][ValidateSet("MT4", "MT5")][string]$Platform,
+  [Parameter(Mandatory = $true)][string]$Broker,
+  [Parameter(Mandatory = $true)][string]$SourceDir,
+  [string]$InstallRoot = "C:\TradingAgent"
+)
+$ErrorActionPreference = "Stop"
+$exe = if ($Platform -eq "MT5") { "terminal64.exe" } else { "terminal.exe" }
+$mql = if ($Platform -eq "MT5") { "MQL5" } else { "MQL4" }
+$editor = if ($Platform -eq "MT5") { "metaeditor64.exe" } else { "metaeditor.exe" }
+$ext = if ($Platform -eq "MT5") { "mq5" } else { "mq4" }
+$compiled = if ($Platform -eq "MT5") { "ex5" } else { "ex4" }
+
+if (-not (Test-Path (Join-Path $SourceDir $exe))) { throw "$exe not found in $SourceDir" }
+$dest = Join-Path $InstallRoot "templates\$($Platform)_$($Broker.ToLower())"
+Write-Host "Copying terminal to $dest ..."
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+Copy-Item -Path (Join-Path $SourceDir "*") -Destination $dest -Recurse -Force
+
+$eaSrc = Join-Path $InstallRoot "ea\$($Platform.ToLower())\ForexExecutionAgent.$ext"
+if (-not (Test-Path $eaSrc)) { throw "Execution agent source not found: $eaSrc (run install_vps.ps1 first)" }
+$experts = Join-Path $dest "$mql\Experts"
+New-Item -ItemType Directory -Force -Path $experts | Out-Null
+Copy-Item $eaSrc $experts -Force
+
+Write-Host "Compiling the Expert Advisor with MetaEditor ..."
+$log = Join-Path $experts "compile.log"
+Start-Process -FilePath (Join-Path $dest $editor) -ArgumentList "/portable", "/compile:`"$(Join-Path $experts "ForexExecutionAgent.$ext")`"", "/log:`"$log`"" -Wait
+if (-not (Test-Path (Join-Path $experts "ForexExecutionAgent.$compiled"))) {
+  Write-Host (Get-Content $log -ErrorAction SilentlyContinue | Out-String)
+  throw "Compilation failed: ForexExecutionAgent.$compiled was not produced. See $log"
+}
+# make sure no previous account data is baked into the template
+Remove-Item (Join-Path $dest "config\*.ini") -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $dest "Logs\*") -Force -Recurse -ErrorAction SilentlyContinue
+Write-Host "Template ready: $dest" -ForegroundColor Green
+Write-Host "Restart the agent so it reports the new template:  Restart-Service TradingAgent"

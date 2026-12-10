@@ -1,0 +1,36 @@
+# Render Blueprint: ONE paid Web Service + ONE Persistent Disk. No worker, no Render PostgreSQL.
+services:
+  - type: web
+    name: forex-trading-platform
+    runtime: python
+    plan: starter               # persistent disks require a paid instance type
+    numInstances: 1             # MUST stay 1 (SQLite on a disk cannot be shared / scaled horizontally)
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    autoDeploy: true
+    disk:
+      name: trading-data
+      mountPath: /var/data
+      sizeGB: 5
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: DATA_DIR
+        value: /var/data
+      - key: ENVIRONMENT
+        value: production
+      - key: TRADING_MODE
+        value: demo
+      - key: LOG_LEVEL
+        value: INFO
+      - key: ADMIN_TELEGRAM_ID
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: MASTER_ENCRYPTION_KEY
+        sync: false
+      - key: VPS_AGENT_SIGNING_SECRET
+        sync: false
+      - key: ENROLLMENT_TOKEN_SECRET
+        sync: false
