@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from sqlalchemy import (JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer,
-                        String, Text, UniqueConstraint)
+                        String, Text, UniqueConstraint, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from app.database.session import utcnow
@@ -45,6 +45,22 @@ class Subscription(Base):
     status: Mapped[str] = mapped_column(String(16), default="ACTIVE")  # ACTIVE|SUSPENDED|EXPIRED|CANCELLED
     note: Mapped[Optional[str]] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class SubscriptionRequest(Base):
+    """A user's request for a subscription/upgrade, decided by the administrator."""
+    __tablename__ = "subscription_requests"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    plan_days: Mapped[int] = mapped_column(Integer)
+    plan_label: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(10), default="PENDING", index=True)  # PENDING|APPROVED|REJECTED|CANCELLED
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    decided_by: Mapped[Optional[int]] = mapped_column(BigInteger)
+    __table_args__ = (
+        Index("uq_subreq_open", "user_id", unique=True, sqlite_where=text("status = 'PENDING'")),
+    )
 
 
 class SubscriptionHistory(Base):
@@ -175,6 +191,11 @@ class TerminalInstance(Base):
     desired_state: Mapped[str] = mapped_column(String(10), default="STOPPED")  # RUNNING|STOPPED
     connect_requested_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
 
+    __table_args__ = (
+        # one live reservation per pending request (retries/double taps cannot stack reservations)
+        Index("uq_terminal_reserved_pending", "pending_id", unique=True, sqlite_where=text("status = 'RESERVED'")),
+    )
+
 
 class TerminalAssignment(Base):
     __tablename__ = "terminal_assignments"
@@ -200,6 +221,12 @@ class PendingConnection(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
     notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+    __table_args__ = (
+        # at most one open request per user + platform + broker
+        Index("uq_pending_open", "user_id", "platform", "broker_id", unique=True,
+              sqlite_where=text("status IN ('WAITING_FOR_SERVER','SLOT_RESERVED')")),
+    )
 
 
 # --------------------------------------------------------------------- instruments & strategies

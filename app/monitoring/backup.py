@@ -17,6 +17,8 @@ def backup_database(db_path: str, backup_dir: str, retention: int = 28) -> str:
     dst = sqlite3.connect(tmp)
     try:
         src.backup(dst)           # consistent snapshot even while the app is writing
+        dst.execute("PRAGMA journal_mode=DELETE")   # make the copy a single self-contained file (no -wal/-shm sidecars)
+        dst.commit()
     finally:
         dst.close()
         src.close()

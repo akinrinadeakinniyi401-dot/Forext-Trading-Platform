@@ -23,7 +23,13 @@ log = get_logger("bot")
 runtime: dict[str, Any] = {"supervisor": None}
 _hits: dict[int, deque] = defaultdict(lambda: deque(maxlen=30))
 
-ADMIN_COMMANDS = {"/admin": "adm:home", "/users": "adm:users", "/accounts": "adm:accts", "/servers": "adm:srvs",
+USER_COMMAND_LIST = [("start", "Main menu"), ("menu", "Main menu"), ("subscription", "Subscription / request an upgrade"),
+                     ("help", "Help and support"), ("cancel", "Cancel the current step")]
+ADMIN_COMMAND_LIST = [("admin", "Admin control panel"), ("requests", "Subscription requests"), ("users", "Users and subscriptions"),
+                      ("accounts", "Connected accounts"), ("servers", "VPS servers"), ("pending", "Pending connections"),
+                      ("strategies", "Strategies"), ("trading_status", "Emergency suspension"), ("system_health", "System health"),
+                      ("alerts", "Recent alerts")]
+ADMIN_COMMANDS = {"/admin": "adm:home", "/requests": "adm:reqs", "/users": "adm:users", "/accounts": "adm:accts", "/servers": "adm:srvs",
                   "/pending": "adm:pend", "/strategies": "adm:strats", "/trading_status": "adm:trade",
                   "/system_health": "adm:health", "/alerts": "adm:alerts"}
 DEL_WARN = ("\n\n⚠ I could NOT delete your last message. Please delete it yourself now and consider changing your trading "
@@ -82,6 +88,8 @@ def _command(s, tid: int, cmd: str, loops: dict, db_ok: str) -> Optional[Screen]
         return "Your access has been suspended.", []
     if cmd in ("/start", "/menu"):
         return ui.terms_screen() if user.tos_accepted_at is None else ui.main_menu(s, user)
+    if cmd == "/subscription":
+        return ui.subscription(s, user)
     if cmd == "/help":
         return texts.HELP, rows([B("Terms & risk disclosure", "tos:show")], [B("Main menu", "menu:main")])
     if cmd == "/cancel":
@@ -115,7 +123,20 @@ def _dec(tid: int, token: str) -> dict:
     return get_cipher().decrypt(token, aad=f"state:{tid}")
 
 
+def _dead_session(s, tid: int, sdata: dict) -> Optional[Screen]:
+    """If the reservation behind this conversation is gone, end the flow BEFORE any more credentials are accepted."""
+    user = s.query(User).filter_by(telegram_id=tid).one()
+    ok, why = accounts.check_link_session(s, user, sdata.get("pending_id", ""))
+    if ok:
+        return None
+    clear_state(s, tid)
+    return why, rows([B("Start again", "lnk:new")], [B("Main menu", "menu:main")])
+
+
 def _link_login(s, tid: int, sdata: dict, text: str) -> tuple[Optional[Screen], bool]:
+    dead = _dead_session(s, tid, sdata)
+    if dead:
+        return dead, False
     try:
         login = accounts.validate_login(text)
     except accounts.AccountError as exc:
@@ -125,6 +146,9 @@ def _link_login(s, tid: int, sdata: dict, text: str) -> tuple[Optional[Screen], 
 
 
 def _link_server(s, tid: int, sdata: dict, text: str) -> tuple[Optional[Screen], bool]:
+    dead = _dead_session(s, tid, sdata)
+    if dead:
+        return dead, False
     try:
         server = accounts.validate_server(text)
     except accounts.AccountError as exc:

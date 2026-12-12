@@ -32,7 +32,8 @@ class Settings(BaseSettings):
 
     # tuning
     heartbeat_timeout_seconds: int = 90
-    slot_reservation_minutes: int = 30
+    slot_reservation_minutes: int = 15      # sliding: refreshed on every linking step
+    pending_request_max_days: int = 7
     enrollment_token_ttl_minutes: int = 30
     command_default_ttl_seconds: int = 90
     strategy_interval_seconds: int = 10

@@ -83,6 +83,13 @@ class TelegramClient:
         await self.call("setWebhook", url=url, secret_token=secret, allowed_updates=["message", "callback_query"],
                         drop_pending_updates=False)
 
+    async def set_commands(self, commands: list[tuple[str, str]], chat_id: Optional[int] = None) -> None:
+        """Publish the "/" command menu (for everyone, or only for one chat such as the administrator)."""
+        params: dict[str, Any] = {"commands": [{"command": c, "description": d} for c, d in commands]}
+        if chat_id is not None:
+            params["scope"] = {"type": "chat", "chat_id": chat_id}
+        await self.call("setMyCommands", **params)
+
     async def delete_webhook(self) -> None:
         await self.call("deleteWebhook", drop_pending_updates=False)
 

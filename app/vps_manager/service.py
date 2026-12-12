@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -152,7 +153,24 @@ def _pick_server(s: Session, platform: str, broker_code: str, only_server: str |
     return best
 
 
+def active_reservation(s: Session, pending: PendingConnection) -> Optional[TerminalInstance]:
+    """The live RESERVED terminal that belongs to this pending request, if any."""
+    if not pending.terminal_id:
+        return None
+    t = s.get(TerminalInstance, pending.terminal_id)
+    return t if t is not None and t.status == "RESERVED" and t.pending_id == pending.id else None
+
+
+def touch_reservation(term: TerminalInstance) -> None:
+    """Sliding expiry: every user step in the linking flow keeps the slot alive."""
+    term.reserved_until = utcnow() + timedelta(minutes=get_settings().slot_reservation_minutes)
+
+
 def reserve_slot(s: Session, pending: PendingConnection, only_server: str | None = None) -> Optional[TerminalInstance]:
+    existing = active_reservation(s, pending)
+    if existing is not None:                    # idempotent: a retry never creates a second reservation
+        touch_reservation(existing)
+        return existing
     broker = s.get(Broker, pending.broker_id)
     srv = _pick_server(s, pending.platform, broker.code, only_server)
     if srv is None:
@@ -161,17 +179,47 @@ def reserve_slot(s: Session, pending: PendingConnection, only_server: str | None
                             broker_id=pending.broker_id, status="RESERVED", pending_id=pending.id,
                             user_id=pending.user_id,
                             reserved_until=utcnow() + timedelta(minutes=get_settings().slot_reservation_minutes))
-    s.add(term)
-    s.flush()
+    try:
+        with s.begin_nested():
+            s.add(term)
+            s.flush()
+    except IntegrityError:                      # concurrent double-tap: the other reservation wins
+        s.expire_all()
+        return s.scalar(select(TerminalInstance).where(TerminalInstance.pending_id == pending.id,
+                                                       TerminalInstance.status == "RESERVED"))
     pending.status = "SLOT_RESERVED"
     pending.terminal_id = term.id
     check_capacity_alerts(s)
     return term
 
 
-def release_terminal(s: Session, term: TerminalInstance, reason: str, status: str = "RELEASED") -> None:
+def ensure_reservation(s: Session, pending: PendingConnection) -> Optional[TerminalInstance]:
+    """Return a valid reservation for a SLOT_RESERVED request, repairing it if the terminal vanished.
+    If no slot can be found the request goes back to the queue (never left in a half-state)."""
+    term = active_reservation(s, pending)
+    if term is not None:
+        touch_reservation(term)
+        return term
+    if pending.status != "SLOT_RESERVED":
+        return None
+    pending.terminal_id = None
+    term = reserve_slot(s, pending)
+    if term is None:
+        pending.status = "WAITING_FOR_SERVER"
+        log_event(s, "capacity", "Lost reservation could not be re-created; request re-queued", level="WARN")
+    return term
+
+
+def release_terminal(s: Session, term: TerminalInstance, reason: str, status: str = "RELEASED",
+                     pending_outcome: Optional[str] = "WAITING_FOR_SERVER") -> None:
+    """Free a slot. If a pending request still points at it, that request is moved to ``pending_outcome``
+    (default: back to the queue) so a request can never be left SLOT_RESERVED without a reserved terminal."""
     if term.status in ("RELEASED", "FAILED"):
         return
+    if term.pending_id and pending_outcome:
+        p = s.get(PendingConnection, term.pending_id)
+        if p is not None and p.status == "SLOT_RESERVED" and p.terminal_id == term.id:
+            p.status, p.terminal_id = pending_outcome, None
     term.status = status
     term.desired_state = "STOPPED"
     term.released_at = utcnow()
@@ -221,8 +269,15 @@ def create_pending(s: Session, user: User, platform: str, broker: Broker, label:
         return existing
     p = PendingConnection(user_id=user.id, platform=platform, broker_id=broker.id, label=label,
                           preferences=preferences or {})
-    s.add(p)
-    s.flush()
+    try:
+        with s.begin_nested():
+            s.add(p)
+            s.flush()
+    except IntegrityError:                      # concurrent duplicate tap: reuse the request that won
+        s.expire_all()
+        return s.scalar(select(PendingConnection).where(
+            PendingConnection.user_id == user.id, PendingConnection.platform == platform,
+            PendingConnection.broker_id == broker.id, PendingConnection.status.in_(("WAITING_FOR_SERVER", "SLOT_RESERVED"))))
     return p
 
 
@@ -262,17 +317,77 @@ def admin_assign_pending(s: Session, pending_id: str, server_id: str, admin_id: 
 
 def expire_reservations(s: Session) -> int:
     n = 0
-    for term in s.scalars(select(TerminalInstance).where(TerminalInstance.status == "RESERVED",
-                                                         TerminalInstance.reserved_until < utcnow())):
-        release_terminal(s, term, "reservation expired")
+    for term in list(s.scalars(select(TerminalInstance).where(TerminalInstance.status == "RESERVED",
+                                                              TerminalInstance.reserved_until < utcnow()))):
         p = s.get(PendingConnection, term.pending_id) if term.pending_id else None
-        if p and p.status == "SLOT_RESERVED":
-            p.status = "EXPIRED"
+        was_reserved = p is not None and p.status == "SLOT_RESERVED" and p.terminal_id == term.id
+        release_terminal(s, term, "reservation expired", pending_outcome="EXPIRED")
+        if was_reserved:
             user = s.get(User, p.user_id)
             notify(s, user.telegram_id, "Your reserved trading slot expired because account details were not "
                                         "submitted in time. Use Connect Trading Account to start again.")
         n += 1
     return n
+
+
+def reconcile_reservations(s: Session) -> dict[str, int]:
+    """Self-healing sweep. Guarantees that failed/abandoned attempts never keep consuming capacity and that
+    pending requests and terminals never disagree. Safe to run repeatedly."""
+    fixed = {"pending_repaired": 0, "orphan_reservations": 0, "stuck_connecting": 0, "stuck_stopping": 0, "stale_requests": 0}
+    now = utcnow()
+    # 1. SLOT_RESERVED requests whose terminal is gone -> back to the queue
+    for p in s.scalars(select(PendingConnection).where(PendingConnection.status == "SLOT_RESERVED")):
+        if active_reservation(s, p) is None:
+            p.status, p.terminal_id = "WAITING_FOR_SERVER", None
+            fixed["pending_repaired"] += 1
+    # 2. RESERVED terminals that no open request owns -> release (orphans)
+    for term in list(s.scalars(select(TerminalInstance).where(TerminalInstance.status == "RESERVED"))):
+        p = s.get(PendingConnection, term.pending_id) if term.pending_id else None
+        if p is None or p.status != "SLOT_RESERVED" or p.terminal_id != term.id:
+            release_terminal(s, term, "orphan reservation", pending_outcome=None)
+            fixed["orphan_reservations"] += 1
+    # 3. CONNECTING terminals without a live account never complete -> release
+    for term in list(s.scalars(select(TerminalInstance).where(TerminalInstance.status == "CONNECTING"))):
+        acct = s.get(TradingAccount, term.account_id) if term.account_id else None
+        if acct is None or acct.status == "REVOKED":
+            release_terminal(s, term, "connecting without a live account", pending_outcome=None)
+            fixed["stuck_connecting"] += 1
+    # 4. STOPPING terminals the VPS never confirmed (e.g. server offline) -> release after 60 min.
+    #    Credentials are already revoked; when the agent returns it stops/wipes terminals the backend no longer lists.
+    for term in list(s.scalars(select(TerminalInstance).where(TerminalInstance.status == "STOPPING",
+                                                              TerminalInstance.last_status_at < now - timedelta(minutes=60)))):
+        release_terminal(s, term, "stop not confirmed within 60 minutes", pending_outcome=None)
+        fixed["stuck_stopping"] += 1
+    # 5. requests that have been waiting for capacity for days
+    cutoff = now - timedelta(days=get_settings().pending_request_max_days)
+    for p in s.scalars(select(PendingConnection).where(PendingConnection.status == "WAITING_FOR_SERVER",
+                                                       PendingConnection.created_at < cutoff)):
+        p.status = "EXPIRED"
+        user = s.get(User, p.user_id)
+        notify(s, user.telegram_id, "Your pending account connection request expired after waiting for capacity. "
+                                    "Use Connect Trading Account to request again.")
+        fixed["stale_requests"] += 1
+    if any(fixed.values()):
+        log_event(s, "capacity", "Reservation reconcile: " + ", ".join(f"{k}={v}" for k, v in fixed.items() if v), level="WARN", data=fixed)
+    return fixed
+
+
+def admin_release_pending(s: Session, pending_id: str, admin_id: int) -> tuple[bool, str]:
+    """Admin tool: cancel an open request and free its slot."""
+    p = s.get(PendingConnection, pending_id)
+    if p is None or p.status not in ("WAITING_FOR_SERVER", "SLOT_RESERVED"):
+        return False, "Request is no longer open"
+    if p.terminal_id:
+        term = s.get(TerminalInstance, p.terminal_id)
+        if term is not None and term.status == "RESERVED":
+            release_terminal(s, term, "released by administrator", pending_outcome=None)
+    p.status, p.terminal_id = "CANCELLED", None
+    audit(s, admin_id, "release_pending", pending_id)
+    user = s.get(User, p.user_id)
+    notify(s, user.telegram_id, "Your pending account connection request was cancelled by the administrator. "
+                                "Use Connect Trading Account to start again.")
+    process_pending(s)
+    return True, "Released"
 
 
 # --------------------------------------------------------------------------- admin actions

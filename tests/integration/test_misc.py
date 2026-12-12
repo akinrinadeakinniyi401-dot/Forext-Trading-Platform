@@ -273,3 +273,23 @@ def test_backtest_engine_runs_and_reports():
     assert len(res.equity_curve) > 1000 and res.max_drawdown_pct >= 0
     for t in res.trades:
         assert t.close_i >= t.open_i and t.sl > 0
+
+
+def test_pending_migration_triggers_a_verified_backup_before_upgrade(tmp_path, monkeypatch):
+    from app.main import run_migrations
+    from app.core.config import reset_settings_cache
+    db = tmp_path / "live.db"
+    monkeypatch.setenv("DATABASE_PATH", str(db))
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    reset_settings_cache()
+    env = {**os.environ, "DATABASE_PATH": str(db), "DATA_DIR": str(tmp_path)}
+    assert subprocess.run([sys.executable, "-m", "alembic", "upgrade", "0001"], cwd=ROOT, env=env, capture_output=True).returncode == 0
+    con = sqlite3.connect(db); con.execute("INSERT INTO users (id, telegram_id, is_banned, created_at) VALUES ('u', 7, 0, '2026-01-01')"); con.commit(); con.close()
+    run_migrations()
+    backups = os.listdir(tmp_path / "backups")
+    assert len(backups) == 1 and backup.verify_backup(str(tmp_path / "backups" / backups[0]))
+    old = sqlite3.connect(tmp_path / "backups" / backups[0])
+    assert old.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0001"       # the backup is the pre-upgrade state
+    assert old.execute("SELECT telegram_id FROM users").fetchone()[0] == 7
+    run_migrations()                                                                              # already at head: no second backup
+    assert len(os.listdir(tmp_path / "backups")) == 1

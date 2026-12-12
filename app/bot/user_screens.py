@@ -20,6 +20,7 @@ from app.database.session import utcnow
 from app.execution import service as execution
 from app.strategies.registry import STRATEGIES, status_map, usable
 from app.strategies.selector import AUTO_ID
+from app.subscriptions import requests as subreq
 from app.subscriptions import service as subs
 from app.vps_manager import service as vps
 
@@ -58,7 +59,12 @@ def _no_account() -> Screen:
 
 # ------------------------------------------------------------------------------ main menu
 def main_menu(s: Session, user: User) -> Screen:
-    return texts.WELCOME, rows(
+    is_admin = bool(user.telegram_id) and user.telegram_id == get_settings().admin_telegram_id
+    admin_row = []
+    if is_admin:
+        n = len(subreq.pending_requests(s))
+        admin_row = [[B("🛠 Admin Panel", "adm:home")], [B(f"Subscription Requests ({n})", "adm:reqs")]]
+    return texts.WELCOME, rows(*admin_row,
         [B("Connect Trading Account", "lnk:new")], [B("My Trading Accounts", "menu:accts")],
         [B("Trading Dashboard", "pick:acc:open")], [B("Select Trading Strategy", "pick:ins:menu")],
         [B("Instrument Settings", "pick:ins:menu")], [B("Risk Management", "pick:rsk:menu")],
@@ -533,7 +539,28 @@ def subscription(s: Session, user: User) -> Screen:
     desc = {"STOP_NEW_ONLY": "no new trades; open positions keep being managed by their exit rules",
             "BROKER_SIDE_ONLY": "no new trades; positions are left with broker-side SL/TP",
             "CLOSE_AFTER_GRACE": "no new trades; positions are closed after a grace period"}.get(pol, pol)
-    return text + f"\n\nIf a subscription expires: {desc}.", rows(back())
+    text += f"\n\nIf a subscription expires: {desc}."
+    req = subreq.open_request(s, user.id)
+    if req is not None:
+        return (text + f"\n\n⏳ Your request for {req.plan_label} (sent {req.created_at:%Y-%m-%d %H:%M} UTC) is waiting for the "
+                       f"administrator's decision. You will be notified."), rows([B("Cancel my request", f"sub:can:{req.id}")], back())
+    verb = "Extend / upgrade" if ok else "Request"
+    return text + "\n\nPayment and approval are handled by the administrator.", rows(
+        *[[B(f"{verb}: {label}", f"sub:req:{days}")] for days, label in subreq.PLANS], back())
+
+
+def subscription_request(s: Session, user: User, days: int) -> Screen:
+    req, msg = subreq.create_request(s, user, days)
+    if req is None or msg != "sent":
+        text, kb = subscription(s, user)
+        return f"{msg}\n\n{text}", kb
+    text, kb = subscription(s, user)
+    return f"✅ Request sent to the administrator. You will be notified when it is approved or rejected.\n\n{text}", kb
+
+
+def subscription_cancel(s: Session, user: User, req_id: str) -> Screen:
+    subreq.cancel_request(s, user, req_id)
+    return subscription(s, user)
 
 
 def route_callback(s: Session, user: User, data: str) -> Screen:
@@ -550,6 +577,11 @@ def route_callback(s: Session, user: User, data: str) -> Screen:
         if p[1] == "no":
             return "You must accept the terms to use the service.", rows([B("Review terms", "tos:show")])
         return terms_screen()
+    if k == "sub":
+        if p[1] == "req":
+            return subscription_request(s, user, int(p[2]))
+        if p[1] == "can":
+            return subscription_cancel(s, user, p[2])
     if k == "pick":
         return pick_account(s, user, ":".join(p[1:]))
     if k == "lnk":

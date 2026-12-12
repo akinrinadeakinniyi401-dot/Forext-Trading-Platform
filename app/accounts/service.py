@@ -69,23 +69,45 @@ def begin_link(s: Session, user: User, platform: str, broker_code: str) -> tuple
     broker = s.scalar(select(Broker).where(Broker.code == broker_code, Broker.enabled.is_(True)))
     if broker is None or platform not in (broker.platforms or []):
         raise AccountError("That broker/platform combination is not supported.")
-    pending = vps.create_pending(s, user, platform, broker)
-    term = s.get(TerminalInstance, pending.terminal_id) if pending.terminal_id else None
-    if term is not None and term.status == "RESERVED":
-        return pending, term
-    term = vps.reserve_slot(s, pending)
+    pending = vps.create_pending(s, user, platform, broker)       # reuses an open request: retries never duplicate
+    if pending.status == "SLOT_RESERVED":
+        term = vps.ensure_reservation(s, pending)                  # keeps (and refreshes) the existing slot or repairs it
+    else:
+        term = vps.reserve_slot(s, pending)
     if term is None:
         vps.check_capacity_alerts(s)
     return pending, term
 
 
+def check_link_session(s: Session, user: User, pending_id: str) -> tuple[bool, str]:
+    """Is this conversation still backed by a live reservation? Called at EVERY linking step so that a user is never
+    asked for (or allowed to send) a password for a reservation that no longer exists. Also keeps the slot alive."""
+    pending = s.get(PendingConnection, pending_id) if pending_id else None
+    if pending is None or pending.user_id != user.id:
+        return False, "This linking session is no longer active. Please start again."
+    if pending.status == "SLOT_RESERVED":
+        if vps.ensure_reservation(s, pending) is not None:
+            return True, "ok"
+        return False, ("Your trading slot is no longer available, so no details were saved. You are back in the queue and will "
+                       "be notified when a slot is free.")
+    if pending.status in ("EXPIRED", "CANCELLED"):
+        return False, "Your reserved slot has expired. Please start again."
+    if pending.status == "WAITING_FOR_SERVER":
+        return False, "No trading slot is available yet. You will be notified when one is free; please do not send any passwords yet."
+    return False, "This linking session is no longer active. Please start again."
+
+
 def submit_credentials(s: Session, user: User, pending_id: str, login: str, server: str, password: str) -> TradingAccount:
     pending = s.get(PendingConnection, pending_id)
-    if pending is None or pending.user_id != user.id or pending.status != "SLOT_RESERVED":
+    if pending is None or pending.user_id != user.id:
         raise AccountError("This linking request is no longer active. Please start again.")
-    term = s.get(TerminalInstance, pending.terminal_id)
-    if term is None or term.status != "RESERVED":
-        raise AccountError("Your reserved slot has expired. Please start again.")
+    if pending.status != "SLOT_RESERVED":
+        _, why = check_link_session(s, user, pending_id)
+        raise AccountError(why)
+    term = vps.ensure_reservation(s, pending)           # refreshes the slot, or repairs/re-queues if it was lost
+    if term is None:
+        raise AccountError("Your trading slot is no longer available, so nothing was saved or connected. You are back in the "
+                           "queue and will be notified when a slot is free.")
     login = validate_login(login)
     server = validate_server(server)
     validate_password(password)
@@ -122,8 +144,8 @@ def cancel_pending(s: Session, user: User, pending_id: str) -> bool:
     if p.terminal_id:
         term = s.get(TerminalInstance, p.terminal_id)
         if term is not None and term.status == "RESERVED":
-            vps.release_terminal(s, term, "link cancelled by user")
-    p.status = "CANCELLED"
+            vps.release_terminal(s, term, "link cancelled by user", pending_outcome=None)
+    p.status, p.terminal_id = "CANCELLED", None
     vps.process_pending(s)
     return True
 

@@ -24,9 +24,32 @@ ROOT = Path(__file__).resolve().parents[1]
 log = get_logger("main")
 
 
+def _pending_migration(db_path: str, cfg: Config) -> bool:
+    """True if the database exists and is behind the newest Alembic revision."""
+    import sqlite3
+    from alembic.script import ScriptDirectory
+    if not os.path.isfile(db_path) or os.path.getsize(db_path) == 0:
+        return False
+    head = ScriptDirectory.from_config(cfg).get_current_head()
+    con = sqlite3.connect(db_path)
+    try:
+        row = con.execute("SELECT version_num FROM alembic_version").fetchone()
+    except sqlite3.OperationalError:
+        return False                      # brand-new / unmanaged database: nothing to protect yet
+    finally:
+        con.close()
+    return (row[0] if row else None) != head
+
+
 def run_migrations() -> None:
     cfg = Config(str(ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "alembic"))
+    st = get_settings()
+    if _pending_migration(st.db_path, cfg):
+        # Data-changing migrations: always keep a verified, consistent copy first.
+        from app.monitoring.backup import backup_database
+        path = backup_database(st.db_path, st.backups_path, st.backup_retention)
+        log.info("pre-migration backup written: %s", os.path.basename(path))
     command.upgrade(cfg, "head")
 
 

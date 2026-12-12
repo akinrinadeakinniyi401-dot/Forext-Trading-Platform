@@ -79,6 +79,7 @@ async def strategy_loop() -> None:
 def _monitor(s) -> None:
     vps.monitor_servers(s)
     vps.expire_reservations(s)
+    vps.reconcile_reservations(s)
     execution.expire_commands(s)
     queue.recover_stale(s)
     # terminals stuck CONNECTING (credentials never accepted/reported) are failed after 6 minutes
@@ -182,6 +183,16 @@ async def webhook_loop() -> None:
     await get_telegram().set_webhook(f"{st.base_url}/telegram/webhook", derive_webhook_secret())
 
 
+async def commands_loop() -> None:
+    """Keep the Telegram "/" menu current: user commands for everyone, plus admin commands only for the administrator."""
+    from app.bot.dispatcher import ADMIN_COMMAND_LIST, USER_COMMAND_LIST
+    tg = get_telegram()
+    await tg.set_commands(USER_COMMAND_LIST)
+    admin = get_settings().admin_telegram_id
+    if admin:
+        await tg.set_commands(USER_COMMAND_LIST + ADMIN_COMMAND_LIST, chat_id=admin)
+
+
 def build_supervisor() -> Supervisor:
     st = get_settings()
     sup = Supervisor()
@@ -192,6 +203,8 @@ def build_supervisor() -> Supervisor:
     sup.add("subscriptions", subscription_loop, 60.0)
     sup.add("housekeeping", housekeeping_loop, 3600.0)
     sup.add("backup", backup_loop, 600.0)
+    if st.telegram_bot_token:
+        sup.add("commands", commands_loop, 3600.0)
     if st.base_url and st.telegram_bot_token:
         sup.add("webhook", webhook_loop, 600.0)
     return sup

@@ -47,6 +47,10 @@ class FakeTelegram:
     async def set_webhook(self, *a, **k):
         pass
 
+    async def set_commands(self, commands, chat_id=None):
+        self.commands = getattr(self, "commands", [])
+        self.commands.append((chat_id, [c for c, _ in commands]))
+
     async def aclose(self):
         pass
 

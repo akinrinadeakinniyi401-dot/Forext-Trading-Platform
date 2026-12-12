@@ -77,8 +77,11 @@ def _process_terminal(s: Session, server: VpsServer, rep: dict, mcache: MarketCa
     acct = s.get(TradingAccount, term.account_id) if term.account_id else None
     term.last_status_at = now
 
+    if term.status == "RESERVED":
+        return      # a reserved slot has no terminal yet: nothing an agent reports may release or alter it
     if status == "STOPPED":
-        if term.status in ("STOPPING",) or term.desired_state == "STOPPED":
+        # Only a terminal we explicitly asked to stop (disconnect) is released by a STOPPED report.
+        if term.status == "STOPPING":
             vps.release_terminal(s, term, "terminal stopped and wiped", "RELEASED")
             vps.process_pending(s)
         return
@@ -268,10 +271,12 @@ def build_response(s: Session, server: VpsServer) -> dict[str, Any]:
     for term in s.scalars(select(TerminalInstance).where(TerminalInstance.server_id == server.id,
                                                          TerminalInstance.status.notin_(("RELEASED", "FAILED")))):
         broker = s.get(Broker, term.broker_id)
-        if term.status in ("STOPPING",) or term.desired_state == "STOPPED":
+        if term.status == "RESERVED":
+            continue        # reservation only: nothing to run, stop or wipe on the VPS
+        if term.status == "STOPPING":
             terminals_out.append({"terminal_id": term.id, "action": "stop_wipe", "platform": term.platform})
             continue
-        if term.status == "RESERVED" or not term.account_id:
+        if not term.account_id:
             continue
         acct = s.get(TradingAccount, term.account_id)
         if acct is None or acct.status == "REVOKED":

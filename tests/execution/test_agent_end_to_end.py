@@ -238,3 +238,24 @@ def test_agent_survives_backend_outage(env):
     agent.client = good
     agent._stop.clear()
     agent.cycle()                              # recovers on the next successful sync
+
+
+def test_reserved_slot_survives_real_agent_cycles_then_links(env):
+    """Regression (real agent code): the agent used to be told to stop_wipe a reserved slot and the backend then released it."""
+    tc, sid, agent, launcher, tmp = env
+    def reserve(s):
+        u = make_user(s, 901)
+        subs.activate(s, u, 30, 111)
+        p, t = accounts.begin_link(s, u, "MT5", "exness")
+        return u.id, p.id, t.id
+    uid, pid, tid = run_sync(reserve)
+    for _ in range(8):
+        resp = agent.cycle()
+        assert all(a["terminal_id"] != tid for a in resp["terminals"])
+        time.sleep(0.02)
+    assert run_sync(lambda s: s.get(TerminalInstance, tid).status, write=False) == "RESERVED"
+    def submit(s):
+        user = s.get(__import__("app.database.models", fromlist=["x"]).User, uid)
+        return accounts.submit_credentials(s, user, pid, "12345678", "Exness-Trial", "pw-secret!").id
+    acct_id = run_sync(submit)
+    assert wait_for(lambda: run_sync(lambda s: s.get(TradingAccount, acct_id).status, write=False) == "ACTIVE", agent)

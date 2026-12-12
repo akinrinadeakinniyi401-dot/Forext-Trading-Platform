@@ -15,6 +15,7 @@ from app.database.models import (PendingConnection, Strategy, SystemEvent, Termi
 from app.database.session import utcnow
 from app.monitoring.events import audit
 from app.strategies.registry import STRATEGIES
+from app.subscriptions import requests as subreq
 from app.subscriptions import service as subs
 from app.vps_manager import service as vps
 
@@ -41,7 +42,9 @@ def panel(s: Session) -> Screen:
             f"Connected Accounts: {connected}\nActive MT4 Accounts: {by.get('MT4', 0)}\nActive MT5 Accounts: {by.get('MT5', 0)}\n"
             f"Pending Connections: {pend}\nTotal VPS Servers: {len(servers)} ({online} online)\nAvailable Terminal Slots: {avail}\n"
             f"Active Trades: {trades}\nSystem Health: {health}{'  (EMERGENCY HALT ACTIVE)' if halt['active'] else ''}")
-    return text, rows([B("VPS Management", "adm:srvs"), B("Pending", "adm:pend")], [B("Users", "adm:users"), B("Accounts", "adm:accts")],
+    n_req = len(subreq.pending_requests(s))
+    text += f"\nSubscription Requests: {n_req}"
+    return text, rows([B(f"Subscription Requests ({n_req})", "adm:reqs")], [B("VPS Management", "adm:srvs"), B("Pending", "adm:pend")], [B("Users", "adm:users"), B("Accounts", "adm:accts")],
                       [B("Strategies", "adm:strats"), B("Trading Status", "adm:trade")], [B("System Health", "adm:health"), B("Alerts", "adm:alerts")],
                       [B("Subscription policy", "adm:pol")])
 
@@ -132,9 +135,15 @@ def pending_list(s: Session) -> Screen:
     lines, kb = [], []
     for p in ps:
         u, b = s.get(User, p.user_id), s.get(Broker, p.broker_id)
-        lines.append(f"{p.status} · {u.telegram_id} · {p.platform} {b.name} · {p.created_at:%m-%d %H:%M}")
+        extra = ""
+        if p.status == "SLOT_RESERVED":
+            t = vps.active_reservation(s, p)
+            extra = f" · slot held until {t.reserved_until:%H:%M} UTC" if t and t.reserved_until else " · slot missing"
+        lines.append(f"{p.status} · {u.telegram_id} · {p.platform} {b.name} · {p.created_at:%m-%d %H:%M}{extra}")
         if p.status == "WAITING_FOR_SERVER":
-            kb.append([B(f"Assign {u.telegram_id} {p.platform}", f"adm:asg:{p.id}")])
+            kb.append([B(f"Assign {u.telegram_id} {p.platform}", f"adm:asg:{p.id}"), B("Cancel", f"adm:relr:{p.id}")])
+        else:
+            kb.append([B(f"Release slot of {u.telegram_id}", f"adm:relr:{p.id}")])
     return "PENDING CONNECTIONS\n\n" + ("\n".join(lines) or "none"), kb + [back(ADM)]
 
 
@@ -204,6 +213,24 @@ def user_sub_action(s: Session, admin_id: int, tid: int, action: str) -> Screen:
         lines = [f"{x.at:%Y-%m-%d %H:%M} {x.action} → {x.new_expiry:%Y-%m-%d}" if x.new_expiry else f"{x.at:%Y-%m-%d} {x.action}" for x in h]
         return "SUBSCRIPTION HISTORY\n\n" + ("\n".join(lines) or "none"), rows(back(f"adm:usr:{tid}"))
     return user_detail(s, tid)
+
+
+def requests_list(s: Session) -> Screen:
+    reqs = subreq.pending_requests(s)
+    if not reqs:
+        return "SUBSCRIPTION REQUESTS\n\nNo requests are waiting.", rows(back(ADM))
+    lines, kb = [], []
+    for r in reqs:
+        u = s.get(User, r.user_id)
+        lines.append(f"{u.telegram_id} @{u.username or '-'} · {r.plan_label} · {r.created_at:%m-%d %H:%M}")
+        kb.append([B(f"✅ {u.telegram_id} {r.plan_label}", f"adm:rqa:{r.id}"), B("❌ Reject", f"adm:rqr:{r.id}")])
+    return "SUBSCRIPTION REQUESTS\n\n" + "\n".join(lines), kb + [back(ADM)]
+
+
+def request_decision(s: Session, admin_id: int, req_id: str, approve: bool) -> Screen:
+    ok, msg = subreq.decide(s, admin_id, req_id, approve)
+    text, kb = requests_list(s)
+    return f"{'✅' if ok else '⚠'} {msg}\n\n{text}", kb
 
 
 def accounts_overview(s: Session) -> Screen:
@@ -318,6 +345,10 @@ def route_admin(s: Session, admin_id: int, data: str, loops: Optional[dict] = No
         return assign_pick_server(s, p[2])
     if a == "asgto":
         return assign_do(s, admin_id, p[2], p[3])
+    if a == "relr":
+        ok, msg = vps.admin_release_pending(s, p[2], admin_id)
+        text, kb = pending_list(s)
+        return f"{msg}\n\n{text}", kb
     if a == "users":
         return users_list(s)
     if a == "usr":
@@ -329,6 +360,10 @@ def route_admin(s: Session, admin_id: int, data: str, loops: Optional[dict] = No
         return user_sub_action(s, admin_id, int(p[2]), p[3])
     if a == "accts":
         return accounts_overview(s)
+    if a == "reqs":
+        return requests_list(s)
+    if a in ("rqa", "rqr"):
+        return request_decision(s, admin_id, p[2], a == "rqa")
     if a == "strats":
         return strategies_list(s)
     if a in ("stst", "stbt"):

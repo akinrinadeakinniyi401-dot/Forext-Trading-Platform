@@ -132,11 +132,12 @@ def test_capacity_freed_assigns_waiting_user_fifo_and_notifies():
     def go(s):
         srv = make_server(s, cap=1)
         a, b, c = make_user(s, 1), make_user(s, 2), make_user(s, 3)
-        _, ta = _pending(s, a)
+        pa, ta = _pending(s, a)
         pb, tb = _pending(s, b)
         pc, tc = _pending(s, c)
         assert tb is None and tc is None
-        vps.release_terminal(s, ta, "test")
+        pa.status = "CANCELLED"                                 # user A leaves the queue; their slot is freed
+        vps.release_terminal(s, ta, "test", pending_outcome=None)
         assert vps.process_pending(s) == 1
         assert pb.status == "SLOT_RESERVED" and pc.status == "WAITING_FOR_SERVER"      # FIFO
         msgs = [j.payload for j in s.scalars(select(Job)) if j.payload.get("chat_id") == 2]

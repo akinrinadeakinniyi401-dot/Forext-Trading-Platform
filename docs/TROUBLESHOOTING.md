@@ -16,6 +16,8 @@
 | "ACCOUNT CONNECTION FAILED" | Wrong login/server/trading password; Exness real vs demo server mixed up; Deriv main password used instead of the MT5 password. |
 | "Expert Advisor not responding" in `/alerts` | The EA is not running: AutoTrading disabled in the terminal, EA not compiled into the template, or the terminal window needs a desktop session. See "Terminals and the Windows service" below. |
 | No trades happen | Dashboard: trading status ACTIVE? subscription active? an instrument with a strategy? demo account? Strategy may output NO TRADE (normal). Check `/alerts` and Render logs for `risk rejected` / `sizing rejected` lines (spread, margin, lot minimum). |
+| "Your reserved slot has expired" right after starting | Fixed in the 2026-12-12 update (see `UPDATE_NOTES_2026-12-12_slot_fix.md`). If it still happens, check `/pending` (held slots, **Release**) and `/alerts` for `Reservation reconcile` entries. |
+| Slots show pending but nobody is linking | The cleanup loop frees them within 15 seconds (or 15 minutes after the last user step). Use `/pending` → **Release slot** to free one immediately. |
 | Orders rejected | Broker stop level, trading hours, insufficient margin, volume limits; see the command error in the logs. |
 | Position without Stop Loss | The reconciler re-applies the intended SL automatically; if it persists close the position manually and report it. |
 | VPS OFFLINE alert | RDP in, check `Get-Service TradingAgent`, internet, disk full, Windows updates. `Restart-Service TradingAgent`. Accounts are not moved automatically. |
