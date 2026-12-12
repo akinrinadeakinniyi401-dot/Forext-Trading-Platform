@@ -42,8 +42,27 @@ if (-not (Test-Path (Join-Path $experts "ForexExecutionAgent.$compiled"))) {
   Write-Host (Get-Content $log -ErrorAction SilentlyContinue | Out-String)
   throw "Compilation failed: ForexExecutionAgent.$compiled was not produced. See $log"
 }
-# make sure no previous account data is baked into the template
-Remove-Item (Join-Path $dest "config\*.ini") -Force -ErrorAction SilentlyContinue
+# make sure no previous account data is baked into the template (saved logins, last account/server, old journals)
+foreach ($cfgDir in @("config", "Config")) {
+  Remove-Item (Join-Path $dest "$cfgDir\*.ini") -Force -ErrorAction SilentlyContinue
+  Remove-Item (Join-Path $dest "$cfgDir\accounts.dat") -Force -ErrorAction SilentlyContinue   # saved accounts of whoever installed the terminal
+}
 Remove-Item (Join-Path $dest "Logs\*") -Force -Recurse -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $dest "logs\*") -Force -Recurse -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $dest "$mql\Logs\*") -Force -Recurse -ErrorAction SilentlyContinue
+
+# report which broker servers this terminal knows (the terminal can only log in to servers in this list)
+foreach ($cfgDir in @("config", "Config")) {
+  $sd = Join-Path $dest "$cfgDir\servers.dat"
+  if (Test-Path $sd) {
+    $b = [IO.File]::ReadAllBytes($sd); $n = $b.Length
+    $text = [Text.Encoding]::ASCII.GetString($b) + "`n" + [Text.Encoding]::Unicode.GetString($b, 0, $n - ($n % 2)) + "`n" + [Text.Encoding]::Unicode.GetString($b, 1, ($n - 1) - (($n - 1) % 2))
+    $names = [regex]::Matches($text, "$Broker-MT[45][A-Za-z]+[0-9]*", "IgnoreCase") | ForEach-Object { $_.Value } | Sort-Object -Unique
+    Write-Host "Servers known to this terminal ($($names.Count)): $($names -join ', ')"
+    if (-not ($names | Where-Object { $_ -match "Trial|Demo" })) {
+      Write-Host "WARNING: no demo (Trial/Demo) servers found. Open the SOURCE terminal, choose File > Open an Account, type '$Broker', wait for the list to load, close the terminal, then run this script again." -ForegroundColor Yellow
+    }
+  }
+}
 Write-Host "Template ready: $dest" -ForegroundColor Green
 Write-Host "Restart the agent so it reports the new template:  Restart-Service TradingAgent"

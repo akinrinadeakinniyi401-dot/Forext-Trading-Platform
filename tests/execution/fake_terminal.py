@@ -120,7 +120,8 @@ class FakeEA(threading.Thread):
 
 class FakeLauncher:
     """Replaces subprocess launch: parses the startup config like the real terminal and starts a FakeEA."""
-    def __init__(self, accept_password=None, **ea_kw):
+    def __init__(self, accept_password=None, journal_text=None, **ea_kw):
+        self.journal_text = journal_text           # what the "terminal" writes to its journal after launch (UTF-16 like MT5)
         self.eas: dict[str, FakeEA] = {}
         self.launched = []
         self.accept_password = accept_password
@@ -130,6 +131,10 @@ class FakeLauncher:
         cfg = next(a for a in cmd if a.startswith("/config:"))[len("/config:"):]
         ini = dict(l.split("=", 1) for l in Path(cfg).read_text().splitlines() if "=" in l)
         files = Path(cwd) / "MQL5" / "Files"
+        if self.journal_text:
+            logs = Path(cwd) / "Logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / "20261212.log").write_bytes(b"\xff\xfe" + self.journal_text.format(login=ini["Login"], server=ini["Server"]).encode("utf-16-le"))
         ea = FakeEA(files, ini["Login"], ini["Password"], self.accept_password, **self.ea_kw)
         ea.start()
         self.eas[Path(cwd).name] = ea

@@ -19,6 +19,7 @@ from app.monitoring.agent_sync import process_sync
 from app.vps_manager import service as vps
 
 log = get_logger("agent_api")
+_last_summary: dict[str, tuple[float, tuple]] = {}
 router = APIRouter()
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -48,7 +49,23 @@ async def sync(request: Request):
     def do(s):
         server = s.get(VpsServer, sid)
         return process_sync(s, server, payload)
-    return await run_db(do)
+    resp = await run_db(do)
+    _log_sync_summary(sid, payload, resp)
+    return resp
+
+
+def _log_sync_summary(sid: str, payload: dict, resp: dict) -> None:
+    """One line when anything changes, otherwise at most once a minute. Shows what the agent sent and what Render answered."""
+    import time
+    terms = tuple(sorted((t.get("terminal_id", "")[:8], t.get("status", "?"), t.get("error_class", "")) for t in payload.get("terminals", [])))
+    sig = (terms, len(payload.get("results", [])), len(resp.get("commands", [])), tuple(sorted((t["terminal_id"][:8], t["action"]) for t in resp.get("terminals", []))))
+    now = time.time()
+    prev = _last_summary.get(sid)
+    if prev is None or prev[1] != sig or now - prev[0] > 60:
+        _last_summary[sid] = (now, sig)
+        log.info("agent sync server=%s sent: terminals=%s results=%d | answered: actions=%s commands=%d approved=%s", sid[:8],
+                 [f"{t}:{st}{':' + c if c else ''}" for t, st, c in terms], len(payload.get("results", [])),
+                 [f"{t}:{a}" for t, a in sig[3]], len(resp.get("commands", [])), resp.get("approved"))
 
 
 @router.post("/api/agent/credentials")
@@ -58,6 +75,7 @@ async def credentials(request: Request):
     terminal_id = str(json.loads(body or b"{}").get("terminal_id", ""))
     creds = await run_db(accounts.get_credentials_for_terminal, sid, terminal_id)
     if creds is None:
+        log.warning("credential request refused server=%s terminal=%s", sid[:8], terminal_id[:8])
         raise HTTPException(404, "No credentials available for this terminal")
     return Response(content=json.dumps(creds), media_type="application/json", headers={"Cache-Control": "no-store"})
 

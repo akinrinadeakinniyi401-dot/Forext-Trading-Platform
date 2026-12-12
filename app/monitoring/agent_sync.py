@@ -10,6 +10,7 @@ from sqlalchemy import delete, select
 from app.accounts import service as accounts
 from app.analysis.market_cache import MarketCache, cache as default_cache
 from app.brokers.symbols import canonicalize
+from app.core.logging import get_logger
 from app.database.models import (AccountInstrument, AccountSnapshot, Broker, OpenPosition, RiskConfig, TerminalInstance,
                                  TradeCommand, TradeHistory, TradingAccount, User, UserStrategyConfig, VpsServer)
 from app.database.session import utcnow
@@ -21,6 +22,7 @@ from app.strategies.selector import AUTO_ID
 from app.vps_manager import service as vps
 from sqlalchemy.orm import Session
 
+log = get_logger("agent_sync")
 SNAPSHOT_EVERY = timedelta(seconds=60)
 SYMBOL_REFRESH = timedelta(hours=12)
 
@@ -88,13 +90,17 @@ def _process_terminal(s: Session, server: VpsServer, rep: dict, mcache: MarketCa
     if acct is None or acct.status == "REVOKED":
         return
     if status == "AUTH_FAILED":
-        _auth_failed(s, term, acct, str(rep.get("error", "")))
+        _auth_failed(s, term, acct, str(rep.get("error", "")), str(rep.get("error_class") or "no_result"), rep.get("diag") or {})
         return
     if status == "ERROR":
-        term.last_error = str(rep.get("error", ""))[:255]
+        err = str(rep.get("error", ""))[:255]
+        if err != term.last_error:
+            log.warning("terminal %s ERROR server=%s detail=%s", term.id[:8], acct.server_name, err)
+        term.last_error = err
         return
     if status == "DISCONNECTED":
         if term.status == "ACTIVE":
+            log.warning("terminal %s DISCONNECTED from broker server=%s", term.id[:8], acct.server_name)
             term.status, acct.status = "DISCONNECTED", "DISCONNECTED"
             user = s.get(User, acct.user_id)
             notify(s, user.telegram_id, f"CONNECTION LOST\n\nYour terminal for account {acct.login_masked} lost its broker "
@@ -126,6 +132,17 @@ def _process_terminal(s: Session, server: VpsServer, rep: dict, mcache: MarketCa
         mcache.update_tick(acct.id, sym, _f(t.get("bid")), _f(t.get("ask")))
 
     user = s.get(User, acct.user_id)
+    actual = str(info.get("server") or "").strip()
+    if actual:
+        if actual.lower() != (acct.server_name or "").strip().lower():
+            log.warning("SERVER MISMATCH terminal=%s requested=%s actual=%s", term.id[:8], acct.server_name, actual)
+            log_event(s, "account", f"Terminal connected to '{actual}' but '{acct.server_name}' was requested", level="WARN", account_id=acct.id)
+            notify_admin(s, f"SERVER MISMATCH\n\nAccount {acct.login_masked}: requested server '{acct.server_name}', terminal is on '{actual}'.",
+                         dedupe_key=f"srvmismatch:{acct.id}")
+        elif previous != "ACTIVE":
+            log.info("terminal %s authorised on requested server %s", term.id[:8], actual)
+    if previous != "ACTIVE":
+        log.info("terminal %s %s -> ACTIVE account=%s server=%s demo=%s", term.id[:8], previous, acct.login_masked, acct.server_name, acct.is_demo)
     if previous == "CONNECTING":
         broker = s.get(Broker, acct.broker_id)
         notify(s, user.telegram_id,
@@ -147,16 +164,37 @@ def _money(v: Optional[float], ccy: Optional[str]) -> str:
     return "n/a" if v is None else f"{v:,.2f} {ccy or ''}".strip()
 
 
-def _auth_failed(s: Session, term: TerminalInstance, acct: TradingAccount, error: str) -> None:
+_FAIL_TEXT = {
+    "invalid_credentials": ("The broker refused the login on server {server}. Please check the account number, that you used the MT4/MT5 "
+                            "TRADING password (not your main/Personal Area password), and that this is the server shown for THIS account."),
+    "account_blocked": "The broker reports this account as disabled, blocked or expired on server {server}.",
+    "server_unreachable": ("Our terminal could not reach broker server {server}. This usually means the server name is not in our terminal's "
+                           "server list (for example demo/trial servers) rather than a wrong password. The administrator has been notified."),
+    "no_result": ("Our terminal gave no login result for server {server} within the time limit. The administrator has been notified "
+                  "with diagnostics."),
+}
+
+
+def _auth_failed(s: Session, term: TerminalInstance, acct: TradingAccount, error: str, error_class: str = "no_result",
+                 diag: Optional[dict] = None) -> None:
     user = s.get(User, acct.user_id)
+    server = acct.server_name or "?"
+    lines = [str(x)[:220] for x in (diag or {}).get("lines", [])][:8]
+    log.warning("LOGIN FAILED terminal=%s platform=%s account=%s requested_server=%s class=%s detail=%s journal=%s",
+                term.id[:8], acct.platform, acct.login_masked, server, error_class, error[:120], " | ".join(lines))
     accounts.disconnect_account(s, acct, reason="authentication failed")
     acct.status = "REVOKED"
     term.desired_state = "STOPPED"
+    term.last_error = f"{error_class}: {error}"[:255]
     notify(s, user.telegram_id,
-           "ACCOUNT CONNECTION FAILED\n\nThe broker did not accept the login. Please check the account number, the exact "
-           "server name and that you used the MT4/MT5 trading password (not your main broker password). Your saved "
-           "credentials were deleted.", [[{"text": "Try again", "callback_data": "lnk:new"}]])
-    log_event(s, "account", f"Authentication failed ({error[:80]})", level="WARN", account_id=acct.id)
+           "ACCOUNT CONNECTION FAILED\n\n" + _FAIL_TEXT.get(error_class, _FAIL_TEXT["no_result"]).format(server=server) +
+           "\n\nYour saved credentials were deleted.", [[{"text": "Try again", "callback_data": "lnk:new"}]])
+    notify_admin(s, f"LOGIN FAILED (diagnostics)\n\nPlatform: {acct.platform}\nAccount: {acct.login_masked}\nServer requested: {server}\n"
+                    f"Cause: {error_class}\nDetail: {error[:120]}\nTerminal journal:\n" + ("\n".join(lines) or "(no journal lines captured)") +
+                    ("\n\nIf the server is a demo/trial server missing from the VPS terminal, refresh its server list (docs/TROUBLESHOOTING.md)."
+                     if error_class in ("server_unreachable", "no_result") else ""),
+                 dedupe_key=f"authfail:{term.id}")
+    log_event(s, "account", f"Login failed ({error_class}) on {server}", level="WARN", account_id=acct.id, data={"journal": lines})
 
 
 def _update_account(s: Session, acct: TradingAccount, info: dict, now: datetime) -> None:

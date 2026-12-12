@@ -9,13 +9,15 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+from . import journal as jr
 from .bridge import Bridge, BridgeError, BridgeTimeout
 from .terminal_manager import TerminalError, TerminalInstance
 
 log = logging.getLogger("agent.worker")
 
 START_TIMEOUT_NO_EA = 150     # seconds before reporting "EA not responding"
-START_TIMEOUT_NO_LOGIN = 90   # seconds with no authorised account => credentials rejected
+START_TIMEOUT_NO_LOGIN = 150  # seconds with no authorised account and no clear journal evidence => give up
+START_TIMEOUT_UNREACHABLE = 60  # ...or when the journal shows the server cannot be reached
 STATE_EVERY, RATES_EVERY, HISTORY_EVERY = 3.0, 5.0, 30.0
 
 
@@ -49,6 +51,12 @@ class TerminalWorker(threading.Thread):
         self._t_state = self._t_rates = self._t_hist = self._t_spec = 0.0
         self._had_active = False
         self._wipe = False
+        self.requested_server = ""
+        self.actual_server = ""
+        self.diag: dict = {}
+        self.error_class = ""
+        self.journal = jr.Journal(terminal.dir, terminal.platform)
+        self._t_diag = 0.0
 
     # ------------------------------------------------------------- external API (agent thread)
     def set_subscriptions(self, subs: dict[str, Any]) -> None:
@@ -67,7 +75,8 @@ class TerminalWorker(threading.Thread):
 
     def drain(self) -> tuple[dict, list[dict]]:
         with self._lock:
-            report = {"terminal_id": self.terminal.terminal_id, "status": self.status, "error": self.error, **self._state}
+            report = {"terminal_id": self.terminal.terminal_id, "status": self.status, "error": self.error,
+                      "error_class": self.error_class, "requested_server": self.requested_server, "diag": self.diag, **self._state}
             self._state = {}
             results, self._results = self._results, []
         return report, results
@@ -101,6 +110,11 @@ class TerminalWorker(threading.Thread):
             return False
         try:
             self.expected_login = str(creds["login"])
+            self.requested_server = str(creds["server"])
+            self.terminal.provision()           # copy the template first, THEN remember existing journal sizes
+            self.journal.mark()
+            log.info("launching terminal %s platform=%s requested_server=%s login=%s", self.terminal.terminal_id[:8],
+                     self.terminal.platform, self.requested_server, "****" + self.expected_login[-4:])
             self.terminal.start(creds["login"], creds["password"], creds["server"])
             self.bridge = Bridge(self.terminal.files_dir)
             self._set("STARTING")
@@ -110,6 +124,27 @@ class TerminalWorker(threading.Thread):
             return False
         finally:
             creds = None  # drop reference to the password
+
+    def _refresh_diag(self) -> None:
+        now = time.time()
+        if now - self._t_diag < 5:
+            return
+        self._t_diag = now
+        try:
+            d = jr.classify(self.journal.read_new(), self.expected_login)
+        except Exception:  # noqa: BLE001 - diagnostics must never break the worker
+            return
+        with self._lock:
+            self.diag = {**d, "requested_server": self.requested_server}
+
+    def _fail(self, cls: str, why: str) -> None:
+        with self._lock:
+            self.error_class = cls
+        log.warning("terminal %s login failed class=%s requested_server=%s journal=%s", self.terminal.terminal_id[:8], cls,
+                    self.requested_server, " | ".join(self.diag.get("lines", [])[-3:]))
+        self._set("AUTH_FAILED", why)         # the report below still carries the journal lines; the wipe happens later
+        self.terminal.stop()
+        self.terminal.remove_startup_config()
 
     def _set(self, status: str, error: str = "") -> None:
         with self._lock:
@@ -139,11 +174,18 @@ class TerminalWorker(threading.Thread):
             return
         login = str(ping.get("login", "0"))
         connected = ping.get("connected") == "1"
+        self.actual_server = ping.get("server", "")
         if login == "0":
-            if since > START_TIMEOUT_NO_LOGIN and not self._had_active:
-                self._set("AUTH_FAILED", "broker rejected the login")
-                self.terminal.stop()
-                self.terminal.remove_startup_config()
+            self._refresh_diag()
+            cls = self.diag.get("class", jr.UNKNOWN)
+            if self._had_active:
+                return
+            if cls == jr.INVALID or cls == jr.BLOCKED:
+                self._fail(cls, "the broker refused this account")                     # explicit evidence: fail at once
+            elif cls == jr.UNREACHABLE and since > START_TIMEOUT_UNREACHABLE:
+                self._fail(cls, "the broker server could not be reached from the VPS terminal")
+            elif since > START_TIMEOUT_NO_LOGIN:
+                self._fail(cls if cls != jr.CONNECTED else jr.UNKNOWN, "the terminal never reported a login result")
             return
         if self.expected_login and login != self.expected_login:
             self._set("ERROR", "terminal logged into an unexpected account")
@@ -152,6 +194,7 @@ class TerminalWorker(threading.Thread):
             if self._had_active:
                 self._set("DISCONNECTED", "broker connection lost")
             return
+        self.diag = {}
         if self.status != "ACTIVE":
             # Report ACTIVE only together with real account data (balance/equity/demo flag), never before.
             self._t_state = 0.0
@@ -176,7 +219,7 @@ class TerminalWorker(threading.Thread):
             pos = b.request("POSITIONS", timeout=8)
             upd: dict[str, Any] = {}
             if acct["ok"]:
-                upd["account"] = {"login": acct.get("login"), "server": acct.get("server"), "balance": _f(acct.get("balance")),
+                upd["account"] = {"login": acct.get("login"), "server": acct.get("server"), "requested_server": self.requested_server, "balance": _f(acct.get("balance")),
                                   "equity": _f(acct.get("equity")), "margin": _f(acct.get("margin")),
                                   "free_margin": _f(acct.get("free_margin")), "currency": acct.get("currency"),
                                   "leverage": int(_f(acct.get("leverage"))), "is_demo": acct.get("is_demo") == "1",

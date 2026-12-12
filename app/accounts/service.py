@@ -8,6 +8,7 @@ from typing import Optional
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from app.core.logging import get_logger
 from app.core.security import get_cipher, login_hash, mask_login
 from app.database.models import (Broker, EncryptedCredential, PendingConnection, RiskConfig, TerminalAssignment,
                                  TerminalInstance, TradeCommand, TradingAccount, User)
@@ -15,6 +16,7 @@ from app.database.session import utcnow
 from app.monitoring.events import log_event
 from app.vps_manager import service as vps
 
+log = get_logger("accounts")
 _LOGIN_RE = re.compile(r"^\d{4,12}$")
 _SERVER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._\-]{2,63}$")
 
@@ -134,6 +136,8 @@ def submit_credentials(s: Session, user: User, pending_id: str, login: str, serv
     s.add(TerminalAssignment(terminal_id=term.id, account_id=acct.id, reason="linked"))
     pending.status = "COMPLETED"
     log_event(s, "account", "Account link submitted", account_id=acct.id, server_id=term.server_id)
+    log.info("link submitted account=%s platform=%s broker=%s requested_server=%s login=%s terminal=%s vps=%s (password stored encrypted, never logged)",
+             acct.id[:8], pending.platform, broker.code, server, acct.login_masked, term.id[:8], term.server_id[:8])
     return acct
 
 
@@ -163,6 +167,8 @@ def get_credentials_for_terminal(s: Session, server_id: str, terminal_id: str) -
         return None
     data = get_cipher().decrypt(cred.ciphertext, aad=acct.id)
     log_event(s, "security", "Credentials released to assigned terminal", account_id=acct.id, server_id=server_id)
+    log.info("credentials released to VPS=%s terminal=%s requested_server=%s login=%s (secret values not logged)", server_id[:8],
+             terminal_id[:8], data["server"], acct.login_masked)
     return {"login": data["login"], "server": data["server"], "password": data["password"],
             "platform": acct.platform, "account_id": acct.id}
 
