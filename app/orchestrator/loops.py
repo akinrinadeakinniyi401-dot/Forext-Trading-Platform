@@ -82,8 +82,8 @@ def _monitor(s) -> None:
     vps.reconcile_reservations(s)
     execution.expire_commands(s)
     queue.recover_stale(s)
-    # terminals stuck CONNECTING (credentials never accepted/reported) are failed after 6 minutes
-    cutoff = utcnow() - timedelta(minutes=6)
+    # terminals stuck CONNECTING (the agent normally reports a precise failure itself; this is only the safety net) after 10 minutes
+    cutoff = utcnow() - timedelta(minutes=10)
     for term in s.scalars(select(TerminalInstance).where(TerminalInstance.status == "CONNECTING",
                                                          TerminalInstance.connect_requested_at < cutoff)):
         acct = s.get(TradingAccount, term.account_id) if term.account_id else None

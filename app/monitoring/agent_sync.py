@@ -2,6 +2,7 @@
 history, symbols, market data and command results. The broker's reported state is the source of truth."""
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -90,7 +91,8 @@ def _process_terminal(s: Session, server: VpsServer, rep: dict, mcache: MarketCa
     if acct is None or acct.status == "REVOKED":
         return
     if status == "AUTH_FAILED":
-        _auth_failed(s, term, acct, str(rep.get("error", "")), str(rep.get("error_class") or "no_result"), rep.get("diag") or {})
+        _auth_failed(s, term, acct, str(rep.get("error", "")), str(rep.get("error_class") or "no_result"), rep.get("diag") or {},
+                     diag_path=str(rep.get("diag_path") or ""), attempts=rep.get("attempts") or [])
         return
     if status == "ERROR":
         err = str(rep.get("error", ""))[:255]
@@ -114,6 +116,11 @@ def _process_terminal(s: Session, server: VpsServer, rep: dict, mcache: MarketCa
     # ---- ACTIVE
     previous = term.status
     if term.desired_state != "RUNNING":
+        return
+    ea = rep.get("ea") or {}
+    if _requires_handshake(server) and not ea.get("ok"):
+        # Agents >= 1.1.0 prove the Expert Advisor is attached, the right version and watching the right folder BEFORE saying ACTIVE.
+        log.warning("terminal %s reported ACTIVE without a verified EA handshake; account stays %s", term.id[:8], previous)
         return
     term.status = "ACTIVE"
     acct.status = "ACTIVE"
@@ -142,7 +149,13 @@ def _process_terminal(s: Session, server: VpsServer, rep: dict, mcache: MarketCa
         elif previous != "ACTIVE":
             log.info("terminal %s authorised on requested server %s", term.id[:8], actual)
     if previous != "ACTIVE":
-        log.info("terminal %s %s -> ACTIVE account=%s server=%s demo=%s", term.id[:8], previous, acct.login_masked, acct.server_name, acct.is_demo)
+        log.info("terminal %s %s -> ACTIVE account=%s server=%s demo=%s | EA handshake: version=%s chart=%s attempt=%s answered_after=%ss data_path=%s",
+                 term.id[:8], previous, acct.login_masked, acct.server_name, acct.is_demo, ea.get("version"), ea.get("chart_symbol"),
+                 ea.get("attempt"), ea.get("answered_after_s"), ea.get("data_path"))
+        if ea and ea.get("trade_allowed") is False:
+            log.warning("terminal %s: Algo Trading is DISABLED in the terminal; orders would be rejected until it is enabled", term.id[:8])
+            notify_admin(s, f"ALGO TRADING DISABLED\n\nTerminal for {acct.login_masked} is connected but Algo Trading is off in MetaTrader; orders will be rejected.",
+                         dedupe_key=f"algooff:{acct.id}")
     if previous == "CONNECTING":
         broker = s.get(Broker, acct.broker_id)
         notify(s, user.telegram_id,
@@ -160,10 +173,17 @@ def _process_terminal(s: Session, server: VpsServer, rep: dict, mcache: MarketCa
         log_event(s, "account", f"Terminal recovered from {previous}", account_id=acct.id)
 
 
+def _requires_handshake(server: VpsServer) -> bool:
+    nums = [int(x) for x in re.findall(r"\d+", server.agent_version or "")[:3]] or [0]
+    return tuple(nums) >= (1, 1, 0)
+
+
 def _money(v: Optional[float], ccy: Optional[str]) -> str:
     return "n/a" if v is None else f"{v:,.2f} {ccy or ''}".strip()
 
 
+_INFRA = ("A technical fault on our trading server (not your login) prevented the connection: {what}. "
+          "The administrator has been notified with diagnostics.")
 _FAIL_TEXT = {
     "invalid_credentials": ("The broker refused the login on server {server}. Please check the account number, that you used the MT4/MT5 "
                             "TRADING password (not your main/Personal Area password), and that this is the server shown for THIS account."),
@@ -172,16 +192,35 @@ _FAIL_TEXT = {
                            "server list (for example demo/trial servers) rather than a wrong password. The administrator has been notified."),
     "no_result": ("Our terminal gave no login result for server {server} within the time limit. The administrator has been notified "
                   "with diagnostics."),
+    "ea_not_attached": _INFRA.replace("{what}", "our execution component did not start in the terminal"),
+    "ea_bridge_silent": _INFRA.replace("{what}", "our execution component started but could not communicate"),
+    "ea_path_mismatch": _INFRA.replace("{what}", "our execution component is using the wrong data folder"),
+    "ea_version_mismatch": _INFRA.replace("{what}", "our execution component is out of date"),
+    "terminal_exited": _INFRA.replace("{what}", "the trading terminal keeps closing"),
+    "template_missing": _INFRA.replace("{what}", "no terminal is installed for this broker/platform"),
+    "wiped_before_success": _INFRA.replace("{what}", "the terminal was stopped before it finished starting"),
+}
+_ADMIN_HINT = {
+    "ea_not_attached": "The terminal started but the Expert Advisor never attached to a chart. Open the diagnostics bundle: mql_logs/ shows whether the EA loaded; "
+                       "terminal_journal/ shows login/symbol problems; report.json shows the process session (session 0 = no desktop) and the chart symbols tried.",
+    "ea_bridge_silent": "The EA runs but the agent cannot see its files: compare report.json bridge paths with the EA's data_path in bridge/status.txt.",
+    "ea_path_mismatch": "The EA writes to a different MetaTrader data folder than the agent watches (terminal not running in portable mode?).",
+    "ea_version_mismatch": "Re-run scripts\\prepare_terminal_template.ps1 so the template contains the newly compiled EA.",
+    "terminal_exited": "Check exit code in report.json and the terminal journal in the bundle.",
+    "template_missing": "Run scripts\\prepare_terminal_template.ps1 for this platform/broker.",
+    "server_unreachable": "If the server is a demo/trial server missing from the VPS terminal, refresh its server list (docs/TROUBLESHOOTING.md).",
+    "no_result": "If the server is a demo/trial server missing from the VPS terminal, refresh its server list (docs/TROUBLESHOOTING.md).",
 }
 
 
 def _auth_failed(s: Session, term: TerminalInstance, acct: TradingAccount, error: str, error_class: str = "no_result",
-                 diag: Optional[dict] = None) -> None:
+                 diag: Optional[dict] = None, diag_path: str = "", attempts: Optional[list] = None) -> None:
     user = s.get(User, acct.user_id)
     server = acct.server_name or "?"
-    lines = [str(x)[:220] for x in (diag or {}).get("lines", [])][:8]
-    log.warning("LOGIN FAILED terminal=%s platform=%s account=%s requested_server=%s class=%s detail=%s journal=%s",
-                term.id[:8], acct.platform, acct.login_masked, server, error_class, error[:120], " | ".join(lines))
+    lines = [str(x)[:220] for x in (diag or {}).get("lines", [])][:10]
+    tried = [f"attempt {a.get('attempt')}: chart={a.get('chart_symbol')} -> {a.get('outcome')}" for a in (attempts or [])][:6]
+    log.warning("LOGIN FAILED terminal=%s platform=%s account=%s requested_server=%s class=%s detail=%s attempts=%s journal=%s bundle=%s",
+                term.id[:8], acct.platform, acct.login_masked, server, error_class, error[:120], tried, " | ".join(lines), diag_path)
     accounts.disconnect_account(s, acct, reason="authentication failed")
     acct.status = "REVOKED"
     term.desired_state = "STOPPED"
@@ -190,11 +229,12 @@ def _auth_failed(s: Session, term: TerminalInstance, acct: TradingAccount, error
            "ACCOUNT CONNECTION FAILED\n\n" + _FAIL_TEXT.get(error_class, _FAIL_TEXT["no_result"]).format(server=server) +
            "\n\nYour saved credentials were deleted.", [[{"text": "Try again", "callback_data": "lnk:new"}]])
     notify_admin(s, f"LOGIN FAILED (diagnostics)\n\nPlatform: {acct.platform}\nAccount: {acct.login_masked}\nServer requested: {server}\n"
-                    f"Cause: {error_class}\nDetail: {error[:120]}\nTerminal journal:\n" + ("\n".join(lines) or "(no journal lines captured)") +
-                    ("\n\nIf the server is a demo/trial server missing from the VPS terminal, refresh its server list (docs/TROUBLESHOOTING.md)."
-                     if error_class in ("server_unreachable", "no_result") else ""),
+                    f"Cause: {error_class}\nDetail: {error[:160]}\n" + ("Attempts:\n" + "\n".join(tried) + "\n" if tried else "") +
+                    (f"VPS diagnostics bundle (no credentials): {diag_path}\n" if diag_path else "") +
+                    "Evidence:\n" + ("\n".join(lines) or "(none captured)") +
+                    (f"\n\n{_ADMIN_HINT[error_class]}" if error_class in _ADMIN_HINT else ""),
                  dedupe_key=f"authfail:{term.id}")
-    log_event(s, "account", f"Login failed ({error_class}) on {server}", level="WARN", account_id=acct.id, data={"journal": lines})
+    log_event(s, "account", f"Login failed ({error_class}) on {server}", level="WARN", account_id=acct.id, data={"journal": lines, "attempts": tried, "bundle": diag_path})
 
 
 def _update_account(s: Session, acct: TradingAccount, info: dict, now: datetime) -> None:

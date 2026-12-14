@@ -18,7 +18,8 @@ import httpx
 from . import AGENT_VERSION
 from .client import BackendClient, enroll
 from .config import AgentConfig, agent_home
-from .terminal_manager import TerminalInstance
+from . import diagnostics as dg
+from .terminal_manager import SymbolCache, TerminalInstance
 from .worker import TerminalWorker
 
 log = logging.getLogger("agent")
@@ -83,10 +84,21 @@ class Agent:
             return
         kwargs = {"launcher": self.launcher} if self.launcher else {}
         inst = TerminalInstance(self.cfg.terminals_root, self.cfg.templates_root, tid, t["platform"], t.get("broker", ""), **kwargs)
-        w = TerminalWorker(inst, t["account_id"], self._creds_fetcher(tid), self.cfg.max_start_failures)
+        w = TerminalWorker(inst, t["account_id"], self._creds_fetcher(tid), self.cfg.max_start_failures,
+                           diag_root=Path(self.cfg.diagnostics_root), symbol_cache=SymbolCache(agent_home() / "symbol_cache.json"))
         self.workers[tid] = w
         w.start()
         log.info("started worker for terminal %s", tid[:8])
+
+    def _wipe_without_worker(self, tid: str, platform: str) -> None:
+        """Wipe a terminal no worker owns (e.g. after an agent restart). If it never worked, keep a scrubbed bundle first."""
+        inst = TerminalInstance(self.cfg.terminals_root, self.cfg.templates_root, tid, platform, "")
+        if inst.dir.exists():
+            never_worked = inst.config_path.exists() or not (inst.files_dir / "bridge" / "status.txt").exists()
+            if never_worked:
+                inst.stop()
+                dg.archive_failure(inst, {"error_class": "wiped_without_worker", "platform": platform}, [], Path(self.cfg.diagnostics_root), "wiped_without_worker")
+        inst.stop(wipe=True)
 
     def apply(self, resp: dict[str, Any]) -> None:
         listed = set()
@@ -100,7 +112,7 @@ class Agent:
                 if w is not None and w.is_alive():
                     w.request_stop(wipe=True)
                 elif tid not in self._stopped_reports:
-                    TerminalInstance(self.cfg.terminals_root, self.cfg.templates_root, tid, t["platform"], "").stop(wipe=True)
+                    self._wipe_without_worker(tid, t["platform"])
                     self._stopped_reports.add(tid)
         for tid, subs in (resp.get("subscriptions") or {}).items():
             if tid in self.workers:
@@ -182,12 +194,24 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--templates-root", default=r"C:\TradingAgent\templates")
     sub.add_parser("run")
     sub.add_parser("check")
+    pr = sub.add_parser("probe", help="safely test ONE demo account on this VPS without Telegram/Render (read-only, never trades)")
+    pr.add_argument("--platform", choices=["MT4", "MT5"], default="MT5")
+    pr.add_argument("--broker", default="exness")
+    pr.add_argument("--login", required=True)
+    pr.add_argument("--server", required=True)
+    pr.add_argument("--timeout", type=int, default=600)
+    pr.add_argument("--allow-real", action="store_true", help="NOT recommended: by default a non-demo account aborts the probe")
     args = ap.parse_args(argv)
     setup_logging()
     if args.cmd == "enroll":
         cmd_enroll(args)
         return 0
     cfg = AgentConfig.load()
+    if args.cmd == "probe":
+        import getpass
+        from .probe import run_probe
+        return run_probe(cfg, args.platform, args.broker, args.login, args.server, getpass.getpass("Demo account TRADING password (not shown, never saved): "),
+                         args.timeout, allow_real=args.allow_real)
     client = BackendClient(cfg.backend_url, cfg.server_id, cfg.agent_secret, cfg.request_timeout)
     if args.cmd == "check":
         Agent(cfg, client).cycle()

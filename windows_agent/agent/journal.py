@@ -35,9 +35,15 @@ def _decode(raw: bytes) -> str:
 
 
 class Journal:
-    def __init__(self, terminal_dir: Path, platform: str):
+    """kind="terminal": <dir>/Logs (Network/Terminal journal).  kind="mql": <dir>/MQL5/Logs (Experts tab: EA Print output)."""
+
+    def __init__(self, terminal_dir: Path, platform: str, kind: str = "terminal"):
         base = Path(terminal_dir)
-        self.dirs = [base / "Logs", base / "logs"] if platform == "MT5" else [base / "logs", base / "Logs"]
+        if kind == "mql":
+            m = "MQL5" if platform == "MT5" else "MQL4"
+            self.dirs = [base / m / "Logs", base / m / "logs"]
+        else:
+            self.dirs = [base / "Logs", base / "logs"] if platform == "MT5" else [base / "logs", base / "Logs"]
         self._baseline: dict[str, int] = {}
 
     def _files(self) -> list[Path]:
@@ -89,3 +95,15 @@ def classify(text: str, login: Optional[str] = None, max_lines: int = 8) -> dict
         if verdict != UNKNOWN:
             break
     return {"class": verdict, "lines": [mask(l, login) for l in recent[-max_lines:]]}
+
+
+_EA_NAME = re.compile(r"ForexExecutionAgent|\bFEA\b", re.I)
+_EA_OK = re.compile(r"loaded successfully|FEA init ok", re.I)
+_EA_BAD = re.compile(r"initialization failed|initialisation failed|cannot load|failed to load|can't load|FEA init FAILED|expert .*(removed|stopped)", re.I)
+
+
+def classify_ea(text: str, max_lines: int = 10) -> dict:
+    """What the MQL (Experts) log says about our EA: did it load, did initialisation fail?"""
+    lines = [ln for ln in text.splitlines() if ln.strip() and _EA_NAME.search(ln)]
+    return {"loaded": any(_EA_OK.search(l) for l in lines), "failed": any(_EA_BAD.search(l) for l in lines),
+            "lines": [re.sub(r"\s+", " ", l).strip()[:220] for l in lines[-max_lines:]]}

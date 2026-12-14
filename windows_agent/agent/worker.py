@@ -1,23 +1,38 @@
-"""One worker thread per terminal: runs the terminal, talks to its EA over the file bridge, executes commands
-and keeps the latest state for the next backend sync."""
+"""One worker thread per terminal: runs the terminal, proves the Expert Advisor is attached and talking to us, talks to it
+over the file bridge, executes commands and keeps the latest state for the next backend sync.
+
+Launch lifecycle (the part that used to fail silently):
+  1. fetch credentials, copy the template, choose candidate startup-chart symbols (cached > Bases history > broker defaults)
+  2. launch the terminal with [StartUp] Expert=ForexExecutionAgent on candidate #1
+  3. the EA must answer a PING within ATTACH_TIMEOUT, and its handshake (version + data path) must match THIS terminal folder
+     - if it does not answer and the logs show it never loaded -> restart on the next candidate symbol (the chart cannot open
+       when the symbol does not exist on the broker, so the EA never attaches)
+  4. only after the handshake, a matching login and real account data is the terminal reported ACTIVE
+  5. every failure writes a scrubbed diagnostics bundle BEFORE anything is wiped
+"""
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
+from . import EXPECTED_EA_VERSION
+from . import diagnostics as dg
 from . import journal as jr
 from .bridge import Bridge, BridgeError, BridgeTimeout
-from .terminal_manager import TerminalError, TerminalInstance
+from .terminal_manager import SymbolCache, TerminalError, TerminalInstance, chart_candidates
 
 log = logging.getLogger("agent.worker")
 
-START_TIMEOUT_NO_EA = 150     # seconds before reporting "EA not responding"
+ATTACH_TIMEOUT = 75           # seconds after launch for the EA to answer PING before the attempt is judged "EA not attached"
 START_TIMEOUT_NO_LOGIN = 150  # seconds with no authorised account and no clear journal evidence => give up
 START_TIMEOUT_UNREACHABLE = 60  # ...or when the journal shows the server cannot be reached
+MAX_ATTEMPTS = 5              # startup-chart symbol attempts (the last one omits Symbol/Period)
 STATE_EVERY, RATES_EVERY, HISTORY_EVERY = 3.0, 5.0, 30.0
 
 
@@ -28,13 +43,23 @@ def _f(v: Any, d: float = 0.0) -> float:
         return d
 
 
+def version_ge(have: str, need: str) -> bool:
+    def parts(v: str) -> tuple:
+        return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3]) or (0,)
+    return parts(have) >= parts(need)
+
+
 class TerminalWorker(threading.Thread):
     def __init__(self, terminal: TerminalInstance, account_id: str, get_credentials: Callable[[], Optional[dict]],
-                 max_start_failures: int = 3):
+                 max_start_failures: int = 3, diag_root: Optional[Path] = None, symbol_cache: Optional[SymbolCache] = None,
+                 read_only: bool = False):
         super().__init__(daemon=True, name=f"term-{terminal.terminal_id[:8]}")
         self.terminal, self.account_id = terminal, account_id
         self.get_credentials = get_credentials
         self.max_start_failures = max_start_failures
+        self.diag_root = Path(diag_root) if diag_root else None
+        self.symbol_cache = symbol_cache
+        self.read_only = read_only                   # probe mode: never place/modify/close anything
         self.status = "STARTING"
         self.error = ""
         self.expected_login: Optional[str] = None
@@ -47,7 +72,6 @@ class TerminalWorker(threading.Thread):
         self._state: dict[str, Any] = {}
         self._subs: dict[str, Any] = {}
         self._want_symbols = False
-        self._failures = 0
         self._t_state = self._t_rates = self._t_hist = self._t_spec = 0.0
         self._had_active = False
         self._wipe = False
@@ -56,7 +80,19 @@ class TerminalWorker(threading.Thread):
         self.diag: dict = {}
         self.error_class = ""
         self.journal = jr.Journal(terminal.dir, terminal.platform)
+        self.mql_journal = jr.Journal(terminal.dir, terminal.platform, "mql")
         self._t_diag = 0.0
+        # launch bookkeeping
+        self._creds: Optional[dict] = None           # held in memory only until ACTIVE / failure
+        self._secrets: list[str] = []
+        self.candidates: list[Optional[str]] = []
+        self.attempt = 0
+        self.attempts_log: list[dict] = []
+        self.ea_info: dict = {}
+        self.ea_evidence: dict = {}
+        self.diag_path = ""
+        self.working_symbol: Optional[str] = None
+        self._exits = 0
 
     # ------------------------------------------------------------- external API (agent thread)
     def set_subscriptions(self, subs: dict[str, Any]) -> None:
@@ -76,7 +112,8 @@ class TerminalWorker(threading.Thread):
     def drain(self) -> tuple[dict, list[dict]]:
         with self._lock:
             report = {"terminal_id": self.terminal.terminal_id, "status": self.status, "error": self.error,
-                      "error_class": self.error_class, "requested_server": self.requested_server, "diag": self.diag, **self._state}
+                      "error_class": self.error_class, "requested_server": self.requested_server, "diag": self.diag,
+                      "ea": self.ea_info, "diag_path": self.diag_path, "attempts": self.attempts_log[-6:], **self._state}
             self._state = {}
             results, self._results = self._results, []
         return report, results
@@ -99,52 +136,123 @@ class TerminalWorker(threading.Thread):
                     log.warning("worker %s error: %s", self.terminal.terminal_id[:8], type(exc).__name__)
                 time.sleep(0.3)
         finally:
+            if self._wipe and not self._had_active and not self.diag_path:
+                self.terminal.stop()                              # a session that never worked must not vanish without evidence
+                self._archive("wiped_before_success")
             self.terminal.stop(wipe=self._wipe)
+            self._creds, self._secrets = None, []
             with self._lock:
                 self.status = "STOPPED"
 
     def _launch(self) -> bool:
-        creds = self.get_credentials()
-        if not creds:
-            self._set("ERROR", "credentials unavailable")
-            return False
+        """First launch (fetch credentials, choose candidate symbols) or relaunch after the terminal died while ACTIVE."""
         try:
-            self.expected_login = str(creds["login"])
-            self.requested_server = str(creds["server"])
-            self.terminal.provision()           # copy the template first, THEN remember existing journal sizes
-            self.journal.mark()
-            log.info("launching terminal %s platform=%s requested_server=%s login=%s", self.terminal.terminal_id[:8],
-                     self.terminal.platform, self.requested_server, "****" + self.expected_login[-4:])
-            self.terminal.start(creds["login"], creds["password"], creds["server"])
-            self.bridge = Bridge(self.terminal.files_dir)
-            self._set("STARTING")
-            return True
+            if self._creds is None:
+                creds = self.get_credentials()
+                if not creds:
+                    self._set("ERROR", "credentials unavailable")
+                    return False
+                self._creds = creds
+                self._secrets = [str(creds["password"])]
+                self.expected_login, self.requested_server = str(creds["login"]), str(creds["server"])
+                self.terminal.provision()
+                if not self.candidates:
+                    cached = self.symbol_cache.get(self.terminal.broker, self.requested_server) if self.symbol_cache else None
+                    self.candidates = chart_candidates(self.terminal.dir, self.terminal.broker, self.requested_server, self.working_symbol or cached, MAX_ATTEMPTS)
+            return self._start_attempt()
         except TerminalError as exc:
-            self._set("ERROR", str(exc)[:200])
+            self._fail("template_missing" if "template" in str(exc).lower() else "terminal_exited", str(exc)[:200])
             return False
-        finally:
-            creds = None  # drop reference to the password
 
-    def _refresh_diag(self) -> None:
+    def _start_attempt(self) -> bool:
+        c = self._creds
+        symbol = self.candidates[self.attempt] if self.attempt < len(self.candidates) else None
+        self.terminal.provision()                  # copy the template first, THEN remember existing journal sizes
+        self.journal.mark()
+        self.mql_journal.mark()
+        files = self.terminal.files_dir
+        for stale in (files / "bridge" / "status.txt",):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        for d in ("in", "out"):
+            for f in (files / "bridge" / d).glob("*"):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+        log.info("launching terminal %s platform=%s attempt=%d/%d chart_symbol=%s requested_server=%s login=%s",
+                 self.terminal.terminal_id[:8], self.terminal.platform, self.attempt + 1, len(self.candidates), symbol,
+                 self.requested_server, "****" + (self.expected_login or "????")[-4:])
+        self.terminal.start(c["login"], c["password"], c["server"], chart_symbol=symbol)
+        self.bridge = Bridge(files)
+        self.attempts_log.append({"attempt": self.attempt + 1, "chart_symbol": symbol, "started_utc": datetime.now(timezone.utc).strftime("%H:%M:%S"),
+                                  "pid": self.terminal.pid, "outcome": "running"})
+        with self._lock:
+            self.error_class = ""
+        self._set("STARTING")
+        return True
+
+    # ------------------------------------------------------------- evidence / failure
+    def _refresh_evidence(self, force: bool = False) -> None:
         now = time.time()
-        if now - self._t_diag < 5:
+        if not force and now - self._t_diag < 5:
             return
         self._t_diag = now
         try:
-            d = jr.classify(self.journal.read_new(), self.expected_login)
+            j = jr.classify(self.journal.read_new(), self.expected_login)
+            ea = jr.classify_ea(self.mql_journal.read_new())
+            facts = dg.process_facts(self.terminal)
+            status_file = dg.read_ea_status(self.terminal.files_dir)
         except Exception:  # noqa: BLE001 - diagnostics must never break the worker
             return
+        lines = list(j["lines"]) + [f"[EA log] {l}" for l in ea["lines"]]
+        if facts.get("terminal_session") == 0:
+            lines.append("WARNING: the terminal runs in Windows session 0 (non-interactive): charts/EAs may not start. Run the agent in a logged-in desktop session.")
         with self._lock:
-            self.diag = {**d, "requested_server": self.requested_server}
+            self.ea_evidence = {"journal": j, "mql": ea, "ea_status_file": status_file, "process": facts,
+                                "bridge": {"files_dir": str(self.terminal.files_dir), "in": str(self.bridge.inbox) if self.bridge else None,
+                                           "out": str(self.bridge.outbox) if self.bridge else None}}
+            self.diag = {**j, "lines": lines[-12:], "requested_server": self.requested_server}
+
+    def _note_attempt(self, outcome: str) -> None:
+        if self.attempts_log:
+            ev = self.ea_evidence
+            self.attempts_log[-1].update({"outcome": outcome, "ended_after_s": round(time.time() - self.terminal.launched_at, 1),
+                                          "exit_code": self.terminal.exit_code(), "journal_class": (ev.get("journal") or {}).get("class"),
+                                          "ea_loaded": (ev.get("mql") or {}).get("loaded"), "ea_status_file": bool(ev.get("ea_status_file"))})
+
+    def _archive(self, label: str) -> None:
+        if self.diag_root is None or self.diag_path:
+            return
+        report = {"error_class": self.error_class or label, "reason": self.error, "platform": self.terminal.platform, "broker": self.terminal.broker,
+                  "requested_server": self.requested_server, "login_masked": "****" + (self.expected_login or "????")[-4:],
+                  "candidates": self.candidates, "attempts": self.attempts_log, "ea_handshake": self.ea_info, "evidence": self.ea_evidence,
+                  "process": dg.process_facts(self.terminal), "had_active": self._had_active}
+        self.diag_path = str(dg.archive_failure(self.terminal, report, self._secrets, self.diag_root, label))
+        log.warning("diagnostics bundle written: %s", self.diag_path)
+
+    def archive_now(self, label: str, extra_secrets: Optional[list[str]] = None) -> str:
+        """Write a diagnostics bundle on demand (probe command). Returns its path."""
+        self.diag_path = ""
+        self._secrets = list(self._secrets) + list(extra_secrets or [])
+        self._refresh_evidence(force=True)
+        self._archive(label)
+        return self.diag_path
 
     def _fail(self, cls: str, why: str) -> None:
+        self._refresh_evidence(force=True)
         with self._lock:
             self.error_class = cls
-        log.warning("terminal %s login failed class=%s requested_server=%s journal=%s", self.terminal.terminal_id[:8], cls,
-                    self.requested_server, " | ".join(self.diag.get("lines", [])[-3:]))
-        self._set("AUTH_FAILED", why)         # the report below still carries the journal lines; the wipe happens later
-        self.terminal.stop()
+        self._note_attempt(cls)
+        log.warning("terminal %s FAILED class=%s requested_server=%s reason=%s evidence=%s", self.terminal.terminal_id[:8], cls,
+                    self.requested_server, why, " | ".join(self.diag.get("lines", [])[-4:]))
+        self._set("AUTH_FAILED", why)            # status name kept for backend compatibility; error_class says what really happened
+        self.terminal.stop()                     # kill first: logs are flushed and unlocked
+        self._archive(cls)                       # preserve evidence BEFORE the config and any wipe
         self.terminal.remove_startup_config()
+        self._creds, self._secrets = None, []
 
     def _set(self, status: str, error: str = "") -> None:
         with self._lock:
@@ -152,31 +260,29 @@ class TerminalWorker(threading.Thread):
 
     # ------------------------------------------------------------- periodic work
     def _tick(self) -> None:
+        if self.status in ("AUTH_FAILED", "ERROR") and not self.terminal.is_running():
+            return
         if not self.terminal.is_running():
-            if self.status in ("ERROR", "AUTH_FAILED"):
-                return
-            self._failures += 1
-            if self._failures > self.max_start_failures:
-                self._set("ERROR", "terminal keeps exiting")
-                return
-            self._set("STARTING", "terminal exited; restarting")
-            time.sleep(min(2 ** self._failures, 30))
-            self._launch()
+            self._on_terminal_exit()
             return
         if self.bridge is None or self.status == "AUTH_FAILED":
             return
         since = time.time() - self.terminal.launched_at
+        # The EA rewrites bridge/status.txt every second. If it is absent/stale the EA is not running, so do not block on a long PING.
+        st = dg.read_ea_status(self.terminal.files_dir)
+        ea_seen = st is not None and _f(st.get("_age"), 999) < 10
         try:
-            ping = self.bridge.request("PING", timeout=3)
+            ping = self.bridge.request("PING", timeout=3.0 if (ea_seen or self._had_active) else 0.6)
         except BridgeTimeout:
-            if since > START_TIMEOUT_NO_EA and self.status != "ACTIVE":
-                self._set("ERROR", "Expert Advisor not responding (is AutoTrading enabled and the EA compiled?)")
+            self._ea_silent(since)
+            return
+        if not self._handshake(ping, since):
             return
         login = str(ping.get("login", "0"))
         connected = ping.get("connected") == "1"
         self.actual_server = ping.get("server", "")
         if login == "0":
-            self._refresh_diag()
+            self._refresh_evidence()
             cls = self.diag.get("class", jr.UNKNOWN)
             if self._had_active:
                 return
@@ -196,7 +302,7 @@ class TerminalWorker(threading.Thread):
             return
         self.diag = {}
         if self.status != "ACTIVE":
-            # Report ACTIVE only together with real account data (balance/equity/demo flag), never before.
+            # Report ACTIVE only together with a verified EA handshake AND real account data (balance/equity/demo flag).
             self._t_state = 0.0
             self._collect()
             with self._lock:
@@ -205,10 +311,82 @@ class TerminalWorker(threading.Thread):
                 return
             self._set("ACTIVE")
             self._had_active = True
-            self._failures = 0
+            self._exits = 0
+            self.working_symbol = self.candidates[self.attempt] if self.attempt < len(self.candidates) else None
+            if self.symbol_cache and self.working_symbol:
+                self.symbol_cache.put(self.terminal.broker, self.requested_server, self.working_symbol)
+            self._note_attempt("active")
+            log.info("terminal %s ACTIVE: EA handshake ok (version=%s chart=%s attempt=%d), login verified on %s", self.terminal.terminal_id[:8],
+                     self.ea_info.get("version"), self.ea_info.get("chart_symbol"), self.attempt + 1, self.actual_server)
             self.terminal.remove_startup_config()
+            self._creds, self._secrets = None, []        # the password is no longer needed in memory
             return
         self._collect()
+
+    def _handshake(self, ping: dict, since: float) -> bool:
+        """The EA answered. Verify it is the right EA, in the right folder, before trusting it with anything."""
+        version = ping.get("ea_version", "")
+        data_path = ping.get("data_path", "")
+        if not version_ge(version, EXPECTED_EA_VERSION):
+            self._fail("ea_version_mismatch", f"the EA in the template reports version '{version or 'unknown'}', expected {EXPECTED_EA_VERSION}: recompile it (prepare_terminal_template.ps1)")
+            return False
+        if data_path and dg.norm_path(data_path) != dg.norm_path(str(self.terminal.dir)):
+            self._fail("ea_path_mismatch", f"the EA uses data folder '{data_path}' but the agent expects '{self.terminal.dir}'")
+            return False
+        if not self.ea_info.get("ok"):
+            self.ea_info = {"ok": True, "version": version, "data_path": data_path, "expected_path": str(self.terminal.dir),
+                            "chart_symbol": ping.get("chart_symbol", ""), "attempt": self.attempt + 1, "answered_after_s": round(since, 1),
+                            "trade_allowed": ping.get("trade_allowed") == "1", "bridge_in": str(self.bridge.inbox), "bridge_out": str(self.bridge.outbox)}
+        return True
+
+    def _ea_silent(self, since: float) -> None:
+        """No PING answer. Decide from evidence - never just 'wait longer'."""
+        self._refresh_evidence()
+        if self._had_active:                       # a running, previously healthy EA stopped answering: report, keep trying
+            if since > ATTACH_TIMEOUT:
+                self._set("ERROR", "Expert Advisor stopped responding")
+            return
+        ev = self.ea_evidence or {}
+        jcls = (ev.get("journal") or {}).get("class", jr.UNKNOWN)
+        if jcls in (jr.INVALID, jr.BLOCKED):
+            self._fail(jcls, "the broker refused this account")
+            return
+        if jcls == jr.UNREACHABLE and since > START_TIMEOUT_UNREACHABLE:
+            self._fail(jcls, "the broker server could not be reached from the VPS terminal")
+            return
+        if since < ATTACH_TIMEOUT:
+            return
+        status_file = ev.get("ea_status_file")
+        if status_file and status_file.get("data_path") and dg.norm_path(status_file["data_path"]) != dg.norm_path(str(self.terminal.dir)):
+            self._fail("ea_path_mismatch", f"the EA writes under '{status_file['data_path']}' but the agent expects '{self.terminal.dir}'")
+            return
+        if status_file or (ev.get("mql") or {}).get("loaded"):
+            self._fail("ea_bridge_silent", "the EA is running but its bridge files are not visible to the agent "
+                                           f"(agent watches {self.bridge.inbox if self.bridge else '?'})")
+            return
+        # The EA never attached to a chart: usually the startup-chart symbol does not exist on this broker.
+        self._note_attempt("ea_not_attached")
+        if self.attempt + 1 < len(self.candidates):
+            log.warning("terminal %s: EA not attached with chart symbol %r; trying the next candidate", self.terminal.terminal_id[:8],
+                        self.candidates[self.attempt])
+            self.attempt += 1
+            self.terminal.stop()
+            self._start_attempt()
+        else:
+            self._fail("ea_not_attached", f"the Expert Advisor never attached after {len(self.candidates)} startup-chart attempts "
+                                          f"({', '.join(str(c) for c in self.candidates)})")
+
+    def _on_terminal_exit(self) -> None:
+        code = self.terminal.exit_code()
+        self._exits += 1
+        self._refresh_evidence(force=True)
+        self._note_attempt("terminal_exited")
+        if self._exits > self.max_start_failures:
+            self._fail("terminal_exited", f"the terminal process keeps exiting (last exit code {code})")
+            return
+        self._set("STARTING", f"terminal exited (code {code}); restarting")
+        time.sleep(min(2 ** self._exits, 10))
+        self._launch()
 
     def _collect(self) -> None:
         now = time.time()
@@ -307,6 +485,8 @@ class TerminalWorker(threading.Thread):
 
     def _execute(self, cmd: dict) -> Optional[dict]:
         cid = cmd["command_id"]
+        if self.read_only and cmd.get("kind") != "LOOKUP":
+            return {"command_id": cid, "ok": False, "error": "read-only probe: trading commands are disabled"}
         # Defence in depth: the command must target THIS terminal and account.
         if cmd.get("terminal_id") != self.terminal.terminal_id or cmd.get("account_id") != self.account_id:
             return {"command_id": cid, "ok": False, "error": "isolation check failed"}

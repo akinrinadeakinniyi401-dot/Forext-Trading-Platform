@@ -18,6 +18,7 @@ class AgentConfig:
     agent_secret: str
     terminals_root: str = r"C:\TradingAgent\terminals"
     templates_root: str = r"C:\TradingAgent\templates"
+    diagnostics_root: str = r"C:\TradingAgent\diagnostics"
     poll_seconds: float = 3.0
     request_timeout: float = 25.0
     max_start_failures: int = 3

@@ -1,7 +1,9 @@
 """Creates, launches and wipes isolated MetaTrader terminal instances (one folder + one process each)."""
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -77,14 +79,18 @@ class TerminalInstance:
     def config_path(self) -> Path:
         return self.dir / "startup.ini"
 
-    def write_startup_config(self, login: str, password: str, server: str, chart_symbol: str = "EURUSD") -> None:
+    def write_startup_config(self, login: str, password: str, server: str, chart_symbol: Optional[str] = "EURUSD") -> None:
         # Credentials exist on disk only between launch and the first successful EA handshake.
         for v in (login, password, server):
             if "\n" in v or "\r" in v:
                 raise TerminalError("Invalid characters in credentials")
+        for v in (chart_symbol or "",):
+            if "\n" in v or "\r" in v:
+                raise TerminalError("Invalid chart symbol")
+        # The EA is attached by [StartUp]; that only works if the chart symbol EXISTS on this broker (Exness e.g. EURUSDm, not EURUSD).
+        start = f"[StartUp]\nExpert={EA_NAME}\n" + (f"Symbol={chart_symbol}\nPeriod=M1\n" if chart_symbol else "")
         ini = (f"[Common]\nLogin={login}\nPassword={password}\nServer={server}\nNewsEnable=0\nKeepPrivate=1\n"
-               f"[Experts]\nAllowLiveTrading=1\nAllowDllImport=0\nEnabled=1\nAccount=0\nProfile=0\n"
-               f"[StartUp]\nExpert={EA_NAME}\nSymbol={chart_symbol}\nPeriod=M1\n")
+               f"[Experts]\nAllowLiveTrading=1\nAllowDllImport=0\nEnabled=1\nAccount=0\nProfile=0\n" + start)
         self.config_path.write_text(ini, encoding="utf-8")
         try:
             os.chmod(self.config_path, 0o600)
@@ -100,14 +106,37 @@ class TerminalInstance:
         except OSError:
             pass
 
-    def start(self, login: str, password: str, server: str) -> None:
+    def start(self, login: str, password: str, server: str, chart_symbol: Optional[str] = "EURUSD") -> None:
         self.provision()
         self.stop(wipe=False)
         kill_processes_in_dir(self.dir)          # never run two sessions for the same account
-        self.write_startup_config(login, password, server)
+        self.write_startup_config(login, password, server, chart_symbol)
         exe = str(self.dir / EXE[self.platform])
-        self._proc = self._launcher([exe, "/portable", f"/config:{self.config_path}"], str(self.dir))
+        self.chart_symbol = chart_symbol
+        self.command = [exe, "/portable", f"/config:{self.config_path}"]
+        self._proc = self._launcher(self.command, str(self.dir))
         self.launched_at = time.time()
+        self.exit_code_value: Optional[int] = None
+
+    @property
+    def pid(self) -> Optional[int]:
+        return getattr(self._proc, "pid", None)
+
+    def exit_code(self) -> Optional[int]:
+        """Exit code if the terminal process has ended (None while running / unknown)."""
+        poll = getattr(self._proc, "poll", None)
+        code = poll() if poll else None
+        if code is not None:
+            self.exit_code_value = code
+        return getattr(self, "exit_code_value", None)
+
+    def redacted_config(self) -> str:
+        """The startup config with the password removed - the only form that may be written to diagnostics."""
+        try:
+            text = self.config_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        return re.sub(r"(?im)^(password\s*=).*$", r"\1***REDACTED***", text)
 
     def is_running(self) -> bool:
         if self._proc is None:
@@ -117,6 +146,7 @@ class TerminalInstance:
 
     def stop(self, wipe: bool = False) -> None:
         if self._proc is not None:
+            self.exit_code()
             try:
                 self._proc.terminate()
                 try:
@@ -130,3 +160,66 @@ class TerminalInstance:
             kill_processes_in_dir(self.dir)
             self.remove_startup_config()
             shutil.rmtree(self.dir, ignore_errors=True)
+
+
+# ------------------------------------------------------------------------------------------ chart symbol selection
+MAJORS = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "AUDUSD", "BTCUSD")
+BROKER_SYMBOL_CANDIDATES = {
+    "exness": ["EURUSDm", "EURUSD", "EURUSDz", "EURUSDc", "EURUSD.", "XAUUSDm", "BTCUSDm"],
+    "deriv": ["EURUSD", "Volatility 75 Index", "Step Index", "Boom 1000 Index"],
+}
+GENERIC_CANDIDATES = ["EURUSD", "GBPUSD", "XAUUSD", "US30", "BTCUSD"]
+
+
+def discover_symbols(terminal_dir: Path, server: str) -> list[str]:
+    """Symbols the terminal already holds history for on this server (Bases/<server>/history/<SYMBOL>)."""
+    out: list[str] = []
+    bases = Path(terminal_dir) / "Bases"
+    try:
+        for d in bases.iterdir():
+            if d.is_dir() and d.name.lower() == server.strip().lower():
+                hist = d / "history"
+                if hist.is_dir():
+                    out = sorted(x.name for x in hist.iterdir() if x.is_dir())
+    except OSError:
+        return []
+    preferred = [s for s in out if s.upper().startswith(MAJORS)]
+    return preferred + [s for s in out if s not in preferred][:3]
+
+
+class SymbolCache:
+    """Remembers which chart symbol worked for a broker/server so later links attach the EA on the first try."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def _load(self) -> dict:
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _key(broker: str, server: str) -> str:
+        return f"{broker.lower()}|{server.strip().lower()}"
+
+    def get(self, broker: str, server: str) -> Optional[str]:
+        return self._load().get(self._key(broker, server))
+
+    def put(self, broker: str, server: str, symbol: str) -> None:
+        data = self._load()
+        data[self._key(broker, server)] = symbol
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def chart_candidates(terminal_dir: Path, broker: str, server: str, cached: Optional[str], limit: int = 5) -> list[Optional[str]]:
+    """Ordered symbols to try as the startup chart. A trailing None means 'no Symbol/Period at all' (last resort)."""
+    seq: list[Optional[str]] = []
+    for s in ([cached] if cached else []) + discover_symbols(terminal_dir, server) + BROKER_SYMBOL_CANDIDATES.get(broker.lower(), GENERIC_CANDIDATES):
+        if s and s not in seq:
+            seq.append(s)
+    return seq[: limit - 1] + [None]

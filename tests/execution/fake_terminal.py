@@ -8,8 +8,14 @@ import pandas as pd
 
 
 class FakeEA(threading.Thread):
-    def __init__(self, files_dir: Path, login: str, password: str, accept_password: str = None, connected=True):
+    def __init__(self, files_dir: Path, login: str, password: str, accept_password: str = None, connected=True,
+                 ea_version: str = "1.1.0", data_path: str = None, chart_symbol: str = "EURUSD", write_status: bool = True, demo: bool = True):
         super().__init__(daemon=True)
+        self.files_dir = Path(files_dir)
+        self.demo = demo
+        self.ea_version, self.chart_symbol, self.write_status = ea_version, chart_symbol, write_status
+        # real MT5 reports the DATA folder (parent of MQL5/Files)
+        self.data_path = data_path if data_path is not None else str(self.files_dir.parent.parent)
         self.dir = Path(files_dir) / "bridge"
         for d in ("in", "out", "done"):
             (self.dir / d).mkdir(parents=True, exist_ok=True)
@@ -27,8 +33,18 @@ class FakeEA(threading.Thread):
     def stop(self):
         self._stop.set()
 
+    def _status(self):
+        if self.write_status:
+            (self.dir / "status.txt").write_text(f"ea_version={self.ea_version}\nstate=running\ndata_path={self.data_path}\nsymbol={self.chart_symbol}\n"
+                                                 f"login={self.login}\nconnected={'1' if self.connected else '0'}\ntrade_allowed=1\n")
+
     def run(self):
+        self._status()
+        last = time.time()
         while not self._stop.is_set():
+            if time.time() - last > 0.3:
+                self._status()
+                last = time.time()
             for f in sorted((self.dir / "in").glob("*.cmd")):
                 if self.mute:
                     continue
@@ -54,12 +70,13 @@ class FakeEA(threading.Thread):
         return out
 
     def op_ping(self, r):
-        return f"status=OK\nlogin={self.login}\nconnected={'1' if self.connected else '0'}\ntrade_allowed=1\n"
+        return (f"status=OK\nlogin={self.login}\nconnected={'1' if self.connected else '0'}\ntrade_allowed=1\nserver=Exness-Trial\n"
+                f"ea_version={self.ea_version}\ndata_path={self.data_path}\nchart_symbol={self.chart_symbol}\n")
 
     def op_account(self, r):
         eq = 1000 + sum(p["profit"] for p in self.positions.values())
         return (f"status=OK\nlogin={self.login}\nserver=Exness-Trial\nbalance=1000\nequity={eq}\nmargin=5\nfree_margin={eq-5}\ncurrency=USD\n"
-                f"leverage=500\nis_demo=1\nmargin_mode=HEDGING\ntrade_allowed=1\n")
+                f"leverage=500\nis_demo={1 if self.demo else 0}\nmargin_mode=HEDGING\ntrade_allowed=1\n")
 
     def op_positions(self, r):
         rows = "".join("R|" + "|".join(str(p[k]) for k in ("ticket", "symbol", "dir", "volume", "price", "sl", "tp", "time", "profit", "swap", "comm", "magic", "comment")) + "\n"
@@ -119,27 +136,51 @@ class FakeEA(threading.Thread):
 
 
 class FakeLauncher:
-    """Replaces subprocess launch: parses the startup config like the real terminal and starts a FakeEA."""
-    def __init__(self, accept_password=None, journal_text=None, **ea_kw):
+    """Replaces subprocess launch: parses the startup config like the real terminal and starts a FakeEA.
+
+    attach_symbols: None = the EA attaches whatever the startup chart symbol is; a set = it attaches ONLY if [StartUp] Symbol is in the set
+    (this reproduces a chart that cannot open because the symbol does not exist on the broker, e.g. EURUSD vs EURUSDm).
+    """
+    def __init__(self, accept_password=None, journal_text=None, attach_symbols=None, ea_version="1.1.0", ea_data_path=None,
+                 exit_code=None, write_status=True, mute=False, **ea_kw):
+        self.mute = mute
         self.journal_text = journal_text           # what the "terminal" writes to its journal after launch (UTF-16 like MT5)
+        self.attach_symbols, self.ea_version, self.ea_data_path = attach_symbols, ea_version, ea_data_path
+        self.exit_code, self.write_status = exit_code, write_status
         self.eas: dict[str, FakeEA] = {}
         self.launched = []
+        self.launch_symbols = []
+        self.configs = []
         self.accept_password = accept_password
         self.ea_kw = ea_kw
 
     def __call__(self, cmd, cwd):
         cfg = next(a for a in cmd if a.startswith("/config:"))[len("/config:"):]
-        ini = dict(l.split("=", 1) for l in Path(cfg).read_text().splitlines() if "=" in l)
+        text = Path(cfg).read_text()
+        self.configs.append(text)
+        ini = dict(l.split("=", 1) for l in text.splitlines() if "=" in l)
+        self.launched.append(cmd)
+        self.launch_symbols.append(ini.get("Symbol"))
+        if self.exit_code is not None:
+            return _Proc(exit_code=self.exit_code)
         files = Path(cwd) / "MQL5" / "Files"
         if self.journal_text:
             logs = Path(cwd) / "Logs"
             logs.mkdir(parents=True, exist_ok=True)
             (logs / "20261212.log").write_bytes(b"\xff\xfe" + self.journal_text.format(login=ini["Login"], server=ini["Server"]).encode("utf-16-le"))
-        ea = FakeEA(files, ini["Login"], ini["Password"], self.accept_password, **self.ea_kw)
-        ea.start()
-        self.eas[Path(cwd).name] = ea
-        self.launched.append(cmd)
-        return _Proc()
+        attaches = self.attach_symbols is None or ini.get("Symbol") in self.attach_symbols
+        ea = None
+        if attaches:
+            mql = Path(cwd) / "MQL5" / "Logs"
+            mql.mkdir(parents=True, exist_ok=True)
+            (mql / "20261212.log").write_bytes(b"\xff\xfe" + (f"FEA init ok version={self.ea_version} data_path={cwd} symbol={ini.get('Symbol')}\r\n"
+                                                              f"ForexExecutionAgent ({ini.get('Symbol')},M1) loaded successfully\r\n").encode("utf-16-le"))
+            ea = FakeEA(files, ini["Login"], ini["Password"], self.accept_password, ea_version=self.ea_version, data_path=self.ea_data_path,
+                        chart_symbol=ini.get("Symbol") or "EURUSD", write_status=self.write_status, **self.ea_kw)
+            ea.mute = self.mute
+            ea.start()
+            self.eas[Path(cwd).name] = ea
+        return _Proc(ea=ea)
 
     def stop_all(self):
         for e in self.eas.values():
@@ -147,17 +188,22 @@ class FakeLauncher:
 
 
 class _Proc:
-    def __init__(self):
-        self.alive = True
+    def __init__(self, ea=None, exit_code=None):
+        self.alive = exit_code is None
+        self.code = exit_code
+        self.ea = ea
+        self.pid = 4242
 
     def poll(self):
-        return None if self.alive else 0
+        return None if self.alive else (self.code if self.code is not None else 0)
 
     def terminate(self):
         self.alive = False
+        if self.ea:
+            self.ea.stop()
 
     def wait(self, timeout=None):
         return 0
 
     def kill(self):
-        self.alive = False
+        self.terminate()

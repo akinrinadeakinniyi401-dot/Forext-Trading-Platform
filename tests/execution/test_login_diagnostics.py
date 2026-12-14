@@ -91,7 +91,7 @@ def test_unknown_server_is_reported_as_server_problem_not_a_wrong_password(env, 
 
 def test_no_evidence_is_reported_as_no_result_after_the_timeout(env, monkeypatch):
     user_msg, admin_msg, _ = run_failure(env, None, monkeypatch, START_TIMEOUT_NO_LOGIN=0.4)
-    assert "gave no login result" in user_msg and "Cause: no_result" in admin_msg and "no journal lines captured" in admin_msg
+    assert "gave no login result" in user_msg and "Cause: no_result" in admin_msg and "Evidence:" in admin_msg and "[EA log]" in admin_msg
 
 
 def test_old_template_journal_lines_do_not_cause_an_instant_failure(env, monkeypatch):

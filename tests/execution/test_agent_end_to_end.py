@@ -60,7 +60,8 @@ def fast_worker(monkeypatch):
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path / "agent_home"))
     from app.database.models import Base
     from app.database.session import get_engine
     Base.metadata.drop_all(get_engine())
@@ -74,7 +75,7 @@ def env(tmp_path):
         templates.mkdir(parents=True)
         (templates / "terminal64.exe").write_text("stub")
         cfg = AgentConfig(backend_url="https://x", server_id=sid, agent_secret=info["agent_secret"], terminals_root=str(tmp_path / "terminals"),
-                          templates_root=str(tmp_path / "templates"))
+                          templates_root=str(tmp_path / "templates"), diagnostics_root=str(tmp_path / "diagnostics"))
         launcher = FakeLauncher()
         agent = Agent(cfg, SignedClient(tc, sid, info["agent_secret"]), launcher=launcher)
         yield tc, sid, agent, launcher, tmp_path
@@ -103,7 +104,7 @@ def link_account(sid, password="pw-secret!", tid=500):
     return run_sync(go)
 
 
-def wait_for(cond, agent, timeout=8.0):
+def wait_for(cond, agent, timeout=25.0):
     end = time.time() + timeout
     while time.time() < end:
         agent.cycle()

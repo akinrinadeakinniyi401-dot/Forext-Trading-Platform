@@ -14,6 +14,41 @@ input int PollMilliseconds = 200;
 #define OUT_DIR  "bridge\\out\\"
 #define DONE_DIR "bridge\\done\\"
 
+
+#define EA_VERSION "1.1.0"      // must equal EXPECTED_EA_VERSION in windows_agent/agent/__init__.py
+#define STATUS_FILE "bridge\\status.txt"
+#define MQLDIR "MQL4"
+ulong g_last_status = 0;
+
+string DataPath() { return TerminalInfoString(TERMINAL_DATA_PATH); }
+
+void EnsureFolders()
+{
+   FolderCreate("bridge");
+   FolderCreate("bridge\\in");
+   FolderCreate("bridge\\out");
+   FolderCreate("bridge\\done");
+}
+
+// Rewritten about once a second. The agent reads it to prove the EA is alive AND writing to the folder the agent watches.
+void WriteStatus(const string state)
+{
+   int h = FileOpen(STATUS_FILE, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(h == INVALID_HANDLE) return;
+   string s = "ea_version=" + EA_VERSION + "\n" +
+              "state=" + state + "\n" +
+              "data_path=" + DataPath() + "\n" +
+              "files_path=" + DataPath() + "\\" + MQLDIR + "\\Files\n" +
+              "symbol=" + _Symbol + "\n" +
+              "period=" + IntegerToString((int)_Period) + "\n" +
+              "login=" + IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN)) + "\n" +
+              "connected=" + (TerminalInfoInteger(TERMINAL_CONNECTED) ? "1" : "0") + "\n" +
+              "trade_allowed=" + (TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) ? "1" : "0") + "\n" +
+              "time=" + IntegerToString((long)TimeLocal()) + "\n";
+   FileWriteString(h, s);
+   FileClose(h);
+}
+
 string g_keys[];
 string g_vals[];
 string g_out = "";
@@ -119,6 +154,9 @@ void OpPing()
    Out("trade_allowed", IsTradeAllowed() ? "1" : "0");
    Out("server", AccountServer());
    Out("build", IntegerToString(TerminalInfoInteger(TERMINAL_BUILD)));
+   Out("ea_version", EA_VERSION);
+   Out("data_path", DataPath());
+   Out("chart_symbol", _Symbol);
 }
 
 void OpAccount()
@@ -374,6 +412,7 @@ void HandleRequest(const string fname)
       FileDelete(IN_DIR + fname);
       return;
    }
+   if(op != "PING" && op != "POSITIONS" && op != "ACCOUNT" && op != "TICKS" && op != "RATES") Print("FEA request op=", op, " id=", id);
    Begin();
    if(op == "PING") OpPing();
    else if(op == "ACCOUNT") OpAccount();
@@ -412,9 +451,27 @@ void ProcessRequests()
 
 int OnInit()
 {
-   EventSetMillisecondTimer(PollMilliseconds);
+   EnsureFolders();
+   if(!EventSetMillisecondTimer(PollMilliseconds))
+   {
+      Print("FEA init FAILED: EventSetMillisecondTimer error ", GetLastError());
+      return INIT_FAILED;
+   }
+   WriteStatus("init");
+   Print("FEA init ok version=", EA_VERSION, " data_path=", DataPath(), " files=", DataPath(), "\\MQL4\\Files symbol=", _Symbol,
+         " period=", (int)_Period, " login=", AccountNumber(), " trade_allowed=", IsTradeAllowed());
    return INIT_SUCCEEDED;
 }
-void OnDeinit(const int reason) { EventKillTimer(); }
-void OnTimer() { ProcessRequests(); }
+void OnDeinit(const int reason)
+{
+   Print("FEA deinit reason=", reason);
+   WriteStatus("stopped");
+   EventKillTimer();
+}
+void OnTimer()
+{
+   ProcessRequests();
+   ulong now = GetTickCount();
+   if(now - g_last_status >= 1000) { g_last_status = now; WriteStatus("running"); }
+}
 void OnTick() {}

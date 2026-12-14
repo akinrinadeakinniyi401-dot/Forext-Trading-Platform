@@ -42,6 +42,13 @@ if (-not (Test-Path (Join-Path $experts "ForexExecutionAgent.$compiled"))) {
   Write-Host (Get-Content $log -ErrorAction SilentlyContinue | Out-String)
   throw "Compilation failed: ForexExecutionAgent.$compiled was not produced. See $log"
 }
+# the agent refuses an EA whose version differs from its own: make sure the freshly compiled file really is version 1.1.0
+$compiledFile = Join-Path $experts "ForexExecutionAgent.$compiled"
+$cb = [IO.File]::ReadAllBytes($compiledFile)
+if (([Text.Encoding]::ASCII.GetString($cb) + [Text.Encoding]::Unicode.GetString($cb)) -notmatch "1\.1\.0") {
+  Write-Host "WARNING: the compiled EA does not contain version 1.1.0 - it was probably compiled from an OLD source file. Check $eaSrc and run again." -ForegroundColor Yellow
+} else { Write-Host "Compiled EA contains version 1.1.0." -ForegroundColor Green }
+
 # make sure no previous account data is baked into the template (saved logins, last account/server, old journals)
 foreach ($cfgDir in @("config", "Config")) {
   Remove-Item (Join-Path $dest "$cfgDir\*.ini") -Force -ErrorAction SilentlyContinue

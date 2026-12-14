@@ -73,4 +73,35 @@ Write-Host "`n== 4. Agent log (launches and failures) ==" -ForegroundColor Cyan
 Get-Content "C:\ProgramData\TradingAgent\logs\agent.log" -Tail 400 -ErrorAction SilentlyContinue |
   Where-Object { $_ -match "launching terminal|login failed|worker|sync failed" } | Select-Object -Last 12
 
+Write-Host "`n== 5. Expert Advisor files, live EA status and Windows sessions ==" -ForegroundColor Cyan
+foreach ($tpl in $templates) {
+  foreach ($f in (Get-ChildItem (Join-Path $tpl.FullName "MQL*\Experts") -Filter "ForexExecutionAgent.ex*" -ErrorAction SilentlyContinue)) {
+    $bytes = [IO.File]::ReadAllBytes($f.FullName)
+    $txt = [Text.Encoding]::ASCII.GetString($bytes) + [Text.Encoding]::Unicode.GetString($bytes)
+    $ok = $txt -match "1\.1\.0"
+    "{0}: {1} bytes, built {2:u}, EA version 1.1.0 inside: {3}" -f $f.FullName, $f.Length, $f.LastWriteTime, $ok
+    if (-not $ok -and $f.Extension -like ".ex*") { Write-Host "PROBLEM: this compiled EA is OLD. Re-run prepare_terminal_template.ps1 to recompile it (the agent rejects it)." -ForegroundColor Red }
+  }
+}
+foreach ($d in (Get-ChildItem "$Root\terminals" -Directory -ErrorAction SilentlyContinue)) {
+  $st = Get-ChildItem (Join-Path $d.FullName "MQL*\Files\bridge") -Filter status.txt -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($st) { Write-Host "Terminal $($d.Name): EA status file age $([int]((Get-Date) - $st.LastWriteTime).TotalSeconds)s"; Get-Content $st.FullName | Select-Object -First 6 }
+  else { Write-Host "Terminal $($d.Name): NO EA status file => the Expert Advisor never started in this terminal" -ForegroundColor Yellow }
+}
+Write-Host "Windows sessions (SessionId 0 = non-interactive services session; MetaTrader charts/EAs may not start there):"
+Get-Process terminal64, terminal, python -ErrorAction SilentlyContinue | Select-Object Name, Id, SessionId | Format-Table -AutoSize | Out-String | Write-Host
+
+Write-Host "`n== 6. Preserved failure bundles (scrubbed, contain NO credentials) ==" -ForegroundColor Cyan
+$bundles = Get-ChildItem "$Root\diagnostics" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 3
+if (-not $bundles) { "none yet" }
+foreach ($b in $bundles) {
+  Write-Host $b.FullName -ForegroundColor White
+  $r = Join-Path $b.FullName "report.json"
+  if (Test-Path $r) {
+    $j = Get-Content $r -Raw | ConvertFrom-Json
+    "  class=$($j.error_class)  server=$($j.requested_server)  terminal_session=$($j.process.terminal_session)  exit_code=$($j.process.exit_code)"
+    foreach ($a in $j.attempts) { "  attempt $($a.attempt): chart=$($a.chart_symbol) outcome=$($a.outcome) ea_loaded=$($a.ea_loaded) journal=$($a.journal_class)" }
+  }
+}
+
 Write-Host "`nDone. Nothing was changed." -ForegroundColor Green
