@@ -194,6 +194,8 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--templates-root", default=r"C:\TradingAgent\templates")
     sub.add_parser("run")
     sub.add_parser("check")
+    bt = sub.add_parser("bridgetest", help="PING a RUNNING terminal's EA through the file bridge and print where it stops (read-only)")
+    bt.add_argument("--files-dir", required=True, help=r"the terminal's MQL5\Files folder, e.g. C:\TradingAgent\terminals\<id>\MQL5\Files")
     pr = sub.add_parser("probe", help="safely test ONE demo account on this VPS without Telegram/Render (read-only, never trades)")
     pr.add_argument("--platform", choices=["MT4", "MT5"], default="MT5")
     pr.add_argument("--broker", default="exness")
@@ -203,6 +205,20 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--allow-real", action="store_true", help="NOT recommended: by default a non-demo account aborts the probe")
     args = ap.parse_args(argv)
     setup_logging()
+    if args.cmd == "bridgetest":
+        from .bridge import Bridge
+        from .diagnostics import read_ea_status
+        files = Path(args.files_dir)
+        print(f"files dir : {files}  (exists={files.is_dir()})")
+        print(f"EA status : {read_ea_status(files)}")
+        res = Bridge(files).selftest()
+        print(f"verdict   : {res['verdict']}   transport: {res['transport_before']} -> {res['transport_after']}")
+        print(f"probe     : {res['probe']}")
+        print(f"PING      : {res['ping'] or res['slots_ping']}")
+        print("EA bridge log (last lines):")
+        for line in res["ea_log"]:
+            print("   ", line)
+        return 0 if res["verdict"] in ("ok", "slots_ok") else 2
     if args.cmd == "enroll":
         cmd_enroll(args)
         return 0

@@ -32,6 +32,7 @@ log = logging.getLogger("agent.worker")
 ATTACH_TIMEOUT = 75           # seconds after launch for the EA to answer PING before the attempt is judged "EA not attached"
 START_TIMEOUT_NO_LOGIN = 150  # seconds with no authorised account and no clear journal evidence => give up
 START_TIMEOUT_UNREACHABLE = 60  # ...or when the journal shows the server cannot be reached
+BRIDGE_SELFTEST_AFTER = 15     # seconds of PING silence (with a live EA status file) before running the bridge self-test
 MAX_ATTEMPTS = 5              # startup-chart symbol attempts (the last one omits Symbol/Period)
 STATE_EVERY, RATES_EVERY, HISTORY_EVERY = 3.0, 5.0, 30.0
 
@@ -93,6 +94,7 @@ class TerminalWorker(threading.Thread):
         self.diag_path = ""
         self.working_symbol: Optional[str] = None
         self._exits = 0
+        self.bridge_selftest: dict = {}
 
     # ------------------------------------------------------------- external API (agent thread)
     def set_subscriptions(self, subs: dict[str, Any]) -> None:
@@ -208,10 +210,15 @@ class TerminalWorker(threading.Thread):
         except Exception:  # noqa: BLE001 - diagnostics must never break the worker
             return
         lines = list(j["lines"]) + [f"[EA log] {l}" for l in ea["lines"]]
+        bridge_log = self.bridge.ea_log_tail(8) if self.bridge else []
+        lines += [f"[EA bridge log] {l}" for l in bridge_log]
+        if self.bridge_selftest:
+            lines.append(f"[bridge self-test] verdict={self.bridge_selftest.get('verdict')} transport={self.bridge_selftest.get('transport_after')}")
         if facts.get("terminal_session") == 0:
             lines.append("WARNING: the terminal runs in Windows session 0 (non-interactive): charts/EAs may not start. Run the agent in a logged-in desktop session.")
         with self._lock:
-            self.ea_evidence = {"journal": j, "mql": ea, "ea_status_file": status_file, "process": facts,
+            self.ea_evidence = {"journal": j, "mql": ea, "ea_status_file": status_file, "process": facts, "ea_bridge_log": bridge_log,
+                                "bridge_selftest": self.bridge_selftest,
                                 "bridge": {"files_dir": str(self.terminal.files_dir), "in": str(self.bridge.inbox) if self.bridge else None,
                                            "out": str(self.bridge.outbox) if self.bridge else None}}
             self.diag = {**j, "lines": lines[-12:], "requested_server": self.requested_server}
@@ -249,7 +256,7 @@ class TerminalWorker(threading.Thread):
         log.warning("terminal %s FAILED class=%s requested_server=%s reason=%s evidence=%s", self.terminal.terminal_id[:8], cls,
                     self.requested_server, why, " | ".join(self.diag.get("lines", [])[-4:]))
         self._set("AUTH_FAILED", why)            # status name kept for backend compatibility; error_class says what really happened
-        self.terminal.stop()                     # kill first: logs are flushed and unlocked
+        self.terminal.stop(graceful=True)        # ask MetaTrader to close first so its logs are flushed; force-kill only if it does not
         self._archive(cls)                       # preserve evidence BEFORE the config and any wipe
         self.terminal.remove_startup_config()
         self._creds, self._secrets = None, []
@@ -272,7 +279,7 @@ class TerminalWorker(threading.Thread):
         st = dg.read_ea_status(self.terminal.files_dir)
         ea_seen = st is not None and _f(st.get("_age"), 999) < 10
         try:
-            ping = self.bridge.request("PING", timeout=3.0 if (ea_seen or self._had_active) else 0.6)
+            ping = self.bridge.ping(timeout=3.0 if (ea_seen or self._had_active) else 0.6)
         except BridgeTimeout:
             self._ea_silent(since)
             return
@@ -333,8 +340,14 @@ class TerminalWorker(threading.Thread):
         if data_path and dg.norm_path(data_path) != dg.norm_path(str(self.terminal.dir)):
             self._fail("ea_path_mismatch", f"the EA uses data folder '{data_path}' but the agent expects '{self.terminal.dir}'")
             return False
+        st = dg.read_ea_status(self.terminal.files_dir) or {}
+        if st.get("portable") == "0":
+            self._fail("ea_not_portable", f"MetaTrader is NOT running in portable mode (data folder '{data_path}' differs from the terminal folder); "
+                                          "the /portable switch was ignored")
+            return False
         if not self.ea_info.get("ok"):
             self.ea_info = {"ok": True, "version": version, "data_path": data_path, "expected_path": str(self.terminal.dir),
+                            "portable": st.get("portable") == "1", "bridge_transport": self.bridge.transport,
                             "chart_symbol": ping.get("chart_symbol", ""), "attempt": self.attempt + 1, "answered_after_s": round(since, 1),
                             "trade_allowed": ping.get("trade_allowed") == "1", "bridge_in": str(self.bridge.inbox), "bridge_out": str(self.bridge.outbox)}
         return True
@@ -357,12 +370,23 @@ class TerminalWorker(threading.Thread):
         if since < ATTACH_TIMEOUT:
             return
         status_file = ev.get("ea_status_file")
+        ea_alive = bool(status_file) or bool((ev.get("mql") or {}).get("loaded"))
+        if ea_alive and not self.bridge_selftest and since > BRIDGE_SELFTEST_AFTER and self.bridge is not None:
+            self._run_bridge_selftest()
+            if self.bridge_selftest.get("verdict") in ("ok", "slots_ok"):
+                return                                   # the next tick's PING will now succeed (possibly on the slot transport)
         if status_file and status_file.get("data_path") and dg.norm_path(status_file["data_path"]) != dg.norm_path(str(self.terminal.dir)):
             self._fail("ea_path_mismatch", f"the EA writes under '{status_file['data_path']}' but the agent expects '{self.terminal.dir}'")
             return
-        if status_file or (ev.get("mql") or {}).get("loaded"):
-            self._fail("ea_bridge_silent", "the EA is running but its bridge files are not visible to the agent "
-                                           f"(agent watches {self.bridge.inbox if self.bridge else '?'})")
+        if ea_alive:
+            if not self.bridge_selftest and self.bridge is not None:
+                self._run_bridge_selftest()
+            self._fail(*self._bridge_failure())
+            return
+        stray = dg.find_stray_data_folders()
+        if stray:
+            self._fail("ea_not_portable", "the EA is writing to a different MetaTrader data folder (the /portable switch was ignored): "
+                                          + "; ".join(s["status_file"] for s in stray))
             return
         # The EA never attached to a chart: usually the startup-chart symbol does not exist on this broker.
         self._note_attempt("ea_not_attached")
@@ -375,6 +399,34 @@ class TerminalWorker(threading.Thread):
         else:
             self._fail("ea_not_attached", f"the Expert Advisor never attached after {len(self.candidates)} startup-chart attempts "
                                           f"({', '.join(str(c) for c in self.candidates)})")
+
+    def _run_bridge_selftest(self) -> None:
+        """Probe + PING + slot-transport check. The result is kept as evidence and drives the failure class."""
+        try:
+            self.bridge_selftest = self.bridge.selftest()
+        except Exception as exc:  # noqa: BLE001
+            self.bridge_selftest = {"verdict": "selftest_error", "error": type(exc).__name__}
+        v = self.bridge_selftest.get("verdict")
+        log.warning("terminal %s bridge self-test verdict=%s transport=%s probe=%s", self.terminal.terminal_id[:8], v,
+                    self.bridge_selftest.get("transport_after"), {k: (self.bridge_selftest.get("probe") or {}).get(k)
+                                                                  for k in ("find_err", "found_count", "open_fail_total", "last_open_err", "in_listing")})
+        if v == "slots_ok":
+            log.warning("terminal %s: directory enumeration inside MetaTrader does not work on this machine; using the slot transport", self.terminal.terminal_id[:8])
+        self._refresh_evidence(force=True)
+
+    def _bridge_failure(self) -> tuple[str, str]:
+        """Precise class + reason from the bridge self-test (never just 'silent')."""
+        st, probe = self.bridge_selftest, (self.bridge_selftest.get("probe") or {})
+        if st.get("verdict") == "request_path_failed":
+            return ("ea_bridge_request_failed",
+                    f"the EA answers the probe but cannot service requests: it sees {probe.get('found_count')} request file(s) "
+                    f"(find_err={probe.get('find_err')}), open_fail_total={probe.get('open_fail_total')}, last_open_err={probe.get('last_open_err')} "
+                    f"on '{probe.get('last_open_name')}', in-folder listing: {probe.get('in_listing')}")
+        if st.get("verdict") == "ea_not_servicing_bridge":
+            return ("ea_bridge_silent", "the EA is running (status file updates) but does not answer even the fixed-name probe: "
+                                        f"it is not reading '{self.bridge.base if self.bridge else '?'}'")
+        return ("ea_bridge_silent", "the EA is running but the agent received no response "
+                                    f"(agent watches {self.bridge.inbox if self.bridge else '?'})")
 
     def _on_terminal_exit(self) -> None:
         code = self.terminal.exit_code()

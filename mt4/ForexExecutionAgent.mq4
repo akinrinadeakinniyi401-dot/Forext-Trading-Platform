@@ -15,10 +15,24 @@ input int PollMilliseconds = 200;
 #define DONE_DIR "bridge\\done\\"
 
 
-#define EA_VERSION "1.1.0"      // must equal EXPECTED_EA_VERSION in windows_agent/agent/__init__.py
+#define EA_VERSION "1.2.0"      // must equal EXPECTED_EA_VERSION in windows_agent/agent/__init__.py
 #define STATUS_FILE "bridge\\status.txt"
 #define MQLDIR "MQL4"
 ulong g_last_status = 0;
+#define SLOT_FILE "slot_0.cmd"
+#define LOG_FILE "bridge\\ea_log.txt"
+#define PROBE_IN "bridge\\probe_in.txt"
+#define PROBE_OUT "bridge\\probe_out.txt"
+int    g_log_lines = 0;
+int    g_routine_logged = 0;
+long   g_find_handle = 0;
+int    g_find_err = 0;
+int    g_found_count = 0;
+int    g_open_fail_total = 0;
+int    g_last_open_err = 0;
+string g_last_open_name = "";
+string g_last_logkey = "";
+uint   g_last_logkey_time = 0;
 
 string DataPath() { return TerminalInfoString(TERMINAL_DATA_PATH); }
 
@@ -44,6 +58,11 @@ void WriteStatus(const string state)
               "login=" + IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN)) + "\n" +
               "connected=" + (TerminalInfoInteger(TERMINAL_CONNECTED) ? "1" : "0") + "\n" +
               "trade_allowed=" + (TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) ? "1" : "0") + "\n" +
+              "portable=" + (StringCompare(TerminalInfoString(TERMINAL_PATH), DataPath(), false) == 0 ? "1" : "0") + "\n" +
+              "find_err=" + IntegerToString(g_find_err) + "\n" +
+              "found_count=" + IntegerToString(g_found_count) + "\n" +
+              "open_fail_total=" + IntegerToString(g_open_fail_total) + "\n" +
+              "log_lines=" + IntegerToString(g_log_lines) + "\n" +
               "time=" + IntegerToString((long)TimeLocal()) + "\n";
    FileWriteString(h, s);
    FileClose(h);
@@ -78,45 +97,133 @@ string RTrim(string s)
    return StringSubstr(s, 0, n);
 }
 
-bool ReadRequest(const string path)
+//--- bridge file layer (EA 1.2.0) ------------------------------------------------------------
+// * Binary reads/writes with EXPLICIT sharing flags: no exclusive handles for antivirus/indexers/the agent to collide with, and no
+//   dependence on text-mode, BOM or CRLF behaviour.
+// * The response name comes from the REQUEST FILE NAME (<id>.cmd -> <id>.res), never from parsed contents.
+// * Responses are written to <name>.tmp and renamed with FileMove: the agent can never read a half-written response.
+// * Every step is logged to bridge\ea_log.txt (the agent reads it) and to the Experts log.
+void FLog(const string msg)
 {
-   ArrayResize(g_keys, 0);
-   ArrayResize(g_vals, 0);
-   int h = FileOpen(path, FILE_READ | FILE_TXT | FILE_ANSI);
-   if(h == INVALID_HANDLE) return false;
-   while(!FileIsEnding(h))
+   Print("FEA ", msg);
+   if(g_log_lines > 4000) return;
+   g_log_lines++;
+   int h = FileOpen(LOG_FILE, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(h == INVALID_HANDLE) return;
+   FileSeek(h, 0, SEEK_END);
+   FileWriteString(h, TimeToString(TimeLocal(), TIME_DATE | TIME_SECONDS) + " " + msg + "\r\n");
+   FileClose(h);
+}
+
+// the same message at most once every 10 s (a failing poll repeats 5 times a second)
+void FLogLimited(const string key, const string msg)
+{
+   uint now = GetTickCount();
+   if(key == g_last_logkey && now - g_last_logkey_time < 10000) return;
+   g_last_logkey = key;
+   g_last_logkey_time = now;
+   FLog(msg);
+}
+
+bool ReadAll(const string path, string &text, int &err)
+{
+   text = "";
+   err = 0;
+   ResetLastError();
+   int h = FileOpen(path, FILE_READ | FILE_BIN | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(h == INVALID_HANDLE) { err = GetLastError(); return false; }
+   int size = (int)FileSize(h);
+   if(size > 0)
    {
-      string line = RTrim(FileReadString(h));
-      int p = StringFind(line, "=");
-      if(p > 0)
-      {
-         int n = ArraySize(g_keys);
-         ArrayResize(g_keys, n + 1);
-         ArrayResize(g_vals, n + 1);
-         g_keys[n] = StringSubstr(line, 0, p);
-         g_vals[n] = StringSubstr(line, p + 1);
-      }
+      uchar buf[];
+      ArrayResize(buf, size);
+      FileReadArray(h, buf, 0, size);
+      text = CharArrayToString(buf, 0, size, CP_UTF8);
    }
    FileClose(h);
+   if(StringLen(text) > 0 && StringGetCharacter(text, 0) == 0xFEFF) text = StringSubstr(text, 1);
    return true;
 }
 
-void WriteText(const string path, const string text)
+void ParseRequest(const string text)
 {
-   int h = FileOpen(path, FILE_WRITE | FILE_TXT | FILE_ANSI);
-   if(h == INVALID_HANDLE) return;
-   FileWriteString(h, text);
+   ArrayResize(g_keys, 0);
+   ArrayResize(g_vals, 0);
+   string lines[];
+   int n = StringSplit(text, '\n', lines);
+   for(int i = 0; i < n; i++)
+   {
+      string line = RTrim(lines[i]);
+      int p = StringFind(line, "=");
+      if(p > 0)
+      {
+         int k = ArraySize(g_keys);
+         ArrayResize(g_keys, k + 1);
+         ArrayResize(g_vals, k + 1);
+         g_keys[k] = StringSubstr(line, 0, p);
+         g_vals[k] = StringSubstr(line, p + 1);
+      }
+   }
+}
+
+bool WriteAtomic(const string path, const string text, int &err)
+{
+   err = 0;
+   string tmp = path + ".tmp";
+   uchar buf[];
+   int n = StringToCharArray(text, buf, 0, WHOLE_ARRAY, CP_UTF8);
+   if(n > 0) n--;                       // drop the terminating zero
+   ResetLastError();
+   int h = FileOpen(tmp, FILE_WRITE | FILE_BIN | FILE_SHARE_READ | FILE_SHARE_WRITE);
+   if(h == INVALID_HANDLE) { err = GetLastError(); return false; }
+   if(n > 0) FileWriteArray(h, buf, 0, n);
    FileClose(h);
+   ResetLastError();
+   if(!FileMove(tmp, 0, path, FILE_REWRITE)) { err = GetLastError(); return false; }
+   return true;
 }
 
 string ReadText(const string path)
 {
-   int h = FileOpen(path, FILE_READ | FILE_TXT | FILE_ANSI);
-   if(h == INVALID_HANDLE) return "";
-   string all = "";
-   while(!FileIsEnding(h)) all += FileReadString(h) + "\n";
-   FileClose(h);
-   return all;
+   string t;
+   int e;
+   if(!ReadAll(path, t, e)) return "";
+   return t;
+}
+
+string BaseName(const string name)
+{
+   for(int i = StringLen(name) - 1; i >= 0; i--)
+   {
+      ushort c = StringGetCharacter(name, i);
+      if(c == '\\' || c == '/') return StringSubstr(name, i + 1);
+   }
+   return name;
+}
+
+bool InList(const string &names[], const string item)
+{
+   for(int i = 0; i < ArraySize(names); i++)
+      if(names[i] == item) return true;
+   return false;
+}
+
+string ListIn()
+{
+   string name, out = "";
+   ResetLastError();
+   long fh = FileFindFirst(IN_DIR + "*", name);
+   if(fh == INVALID_HANDLE) return "(empty)";
+   int c = 0;
+   do
+   {
+      if(c < 8) out += (c > 0 ? "," : "") + BaseName(name);
+      c++;
+   }
+   while(FileFindNext(fh, name));
+   FileFindClose(fh);
+   if(c > 8) out += ",+" + IntegerToString(c - 8) + " more";
+   return out;
 }
 
 int Tf(const string s)
@@ -155,6 +262,7 @@ void OpPing()
    Out("server", AccountServer());
    Out("build", IntegerToString(TerminalInfoInteger(TERMINAL_BUILD)));
    Out("ea_version", EA_VERSION);
+   Out("nonce", P("nonce"));
    Out("data_path", DataPath());
    Out("chart_symbol", _Symbol);
 }
@@ -400,19 +508,52 @@ void OpLookup()
 }
 
 //--- request handling ----------------------------------------------------
-void HandleRequest(const string fname)
+bool IsRoutine(const string op)
 {
-   if(!ReadRequest(IN_DIR + fname)) return;
-   string id = P("id"), op = P("op"), cmd_id = P("cmd_id");
-   bool idem = (op == "OPEN" || op == "MODIFY" || op == "CLOSE") && StringLen(cmd_id) > 0;
-   string done_path = DONE_DIR + cmd_id + ".res";
-   if(idem && FileIsExist(done_path))
+   return (op == "PING" || op == "POSITIONS" || op == "ACCOUNT" || op == "TICKS" || op == "RATES" || op == "HISTORY" || op == "SPEC" || op == "SYMBOLS");
+}
+
+void HandleRequest(const string base)
+{
+   string path = IN_DIR + base;
+   string stem = StringSubstr(base, 0, StringLen(base) - 4);
+   string text;
+   int err;
+   if(!ReadAll(path, text, err))
    {
-      WriteText(OUT_DIR + id + ".res", ReadText(done_path) + "replayed=1\n#END\n");
-      FileDelete(IN_DIR + fname);
+      g_open_fail_total++;
+      g_last_open_err = err;
+      g_last_open_name = base;
+      FLogLimited("openfail", "cannot open request " + base + " err=" + IntegerToString(err) + " (retrying on the next poll)");
       return;
    }
-   if(op != "PING" && op != "POSITIONS" && op != "ACCOUNT" && op != "TICKS" && op != "RATES") Print("FEA request op=", op, " id=", id);
+   ParseRequest(text);
+   string id = P("id");
+   string op = P("op");
+   string cmd_id = P("cmd_id");
+   if(StringLen(id) == 0) id = stem;
+   bool routine = IsRoutine(op);
+   bool verbose = (!routine || g_routine_logged < 60);
+   if(verbose)
+   {
+      if(routine) g_routine_logged++;
+      FLog("request file=" + base + " bytes=" + IntegerToString(StringLen(text)) + " keys=" + IntegerToString(ArraySize(g_keys)) + " op=" + op + " id=" + id);
+   }
+   bool idem = (op == "OPEN" || op == "MODIFY" || op == "CLOSE") && StringLen(cmd_id) > 0;
+   string done_path = DONE_DIR + cmd_id + ".res";
+   string resp_path = OUT_DIR + stem + ".res";
+   int werr = 0;
+   if(idem && FileIsExist(done_path))
+   {
+      // replay the stored result, do NOT trade again
+      if(WriteAtomic(resp_path, ReadText(done_path) + "replayed=1\nreq_id=" + id + "\n#END\n", werr))
+      {
+         FLog("replayed stored result for cmd " + cmd_id);
+         FileDelete(path);
+      }
+      else FLogLimited("wrfail", "cannot write response " + resp_path + " err=" + IntegerToString(werr));
+      return;
+   }
    Begin();
    if(op == "PING") OpPing();
    else if(op == "ACCOUNT") OpAccount();
@@ -427,37 +568,101 @@ void HandleRequest(const string fname)
    else if(op == "CLOSE") OpClose();
    else if(op == "LOOKUP") OpLookup();
    else Fail("unknown op");
-   if(idem) WriteText(done_path, g_out);
-   WriteText(OUT_DIR + id + ".res", g_out + "#END\n");
-   FileDelete(IN_DIR + fname);
+   if(idem) WriteAtomic(done_path, g_out, werr);
+   if(!WriteAtomic(resp_path, g_out + "req_id=" + id + "\n#END\n", werr))
+   {
+      FLogLimited("wrfail", "cannot write response " + resp_path + " err=" + IntegerToString(werr) + " (request kept, retrying)");
+      return;
+   }
+   if(verbose) FLog("response written " + stem + ".res op=" + op + " bytes=" + IntegerToString(StringLen(g_out)));
+   if(!FileDelete(path)) FLogLimited("delfail", "could not delete request " + base + " err=" + IntegerToString(GetLastError()));
+}
+
+int FindRequests(string &names[])
+{
+   ArrayResize(names, 0);
+   string name;
+   ResetLastError();
+   long fh = FileFindFirst(IN_DIR + "*.cmd", name);
+   g_find_handle = fh;
+   if(fh == INVALID_HANDLE) g_find_err = GetLastError();      // 4099 = nothing found (normal when idle)
+   else
+   {
+      g_find_err = 0;
+      do
+      {
+         string base = BaseName(name);                        // tolerate a returned path prefix
+         int L = StringLen(base);
+         if(L > 4 && StringSubstr(base, L - 4) == ".cmd")
+         {
+            int n = ArraySize(names);
+            ArrayResize(names, n + 1);
+            names[n] = base;
+         }
+      }
+      while(FileFindNext(fh, name) && ArraySize(names) < 20);
+      FileFindClose(fh);
+   }
+   // the fixed-name slot is checked directly: it works even if directory enumeration is broken on this machine
+   if(FileIsExist(IN_DIR + SLOT_FILE) && !InList(names, SLOT_FILE))
+   {
+      int n2 = ArraySize(names);
+      ArrayResize(names, n2 + 1);
+      names[n2] = SLOT_FILE;
+   }
+   g_found_count = ArraySize(names);
+   return g_found_count;
 }
 
 void ProcessRequests()
 {
    string names[];
-   string name;
-   long fh = FileFindFirst(IN_DIR + "*.cmd", name);
-   if(fh == INVALID_HANDLE) return;
-   do
-   {
-      int n = ArraySize(names);
-      ArrayResize(names, n + 1);
-      names[n] = name;
-   }
-   while(FileFindNext(fh, name) && ArraySize(names) < 20);
-   FileFindClose(fh);
+   if(FindRequests(names) == 0) return;
    for(int i = 0; i < ArraySize(names); i++) HandleRequest(names[i]);
+}
+
+// Probe mailbox: fixed file names, no directory enumeration. Lets the agent tell "EA alive but cannot discover/open requests"
+// from "EA not servicing the bridge at all", and reports what the EA itself sees.
+void ProcessProbe()
+{
+   if(!FileIsExist(PROBE_IN)) return;
+   string text;
+   int err;
+   if(!ReadAll(PROBE_IN, text, err))
+   {
+      FLogLimited("probefail", "cannot open probe_in.txt err=" + IntegerToString(err));
+      return;
+   }
+   ParseRequest(text);
+   string nonce = P("nonce");
+   string r = "status=OK\nnonce=" + nonce + "\nea_version=" + EA_VERSION + "\ndata_path=" + DataPath() +
+              "\nfind_handle=" + IntegerToString(g_find_handle) + "\nfind_err=" + IntegerToString(g_find_err) +
+              "\nfound_count=" + IntegerToString(g_found_count) + "\nopen_fail_total=" + IntegerToString(g_open_fail_total) +
+              "\nlast_open_err=" + IntegerToString(g_last_open_err) + "\nlast_open_name=" + g_last_open_name +
+              "\nin_listing=" + ListIn() + "\n";
+   int werr;
+   if(WriteAtomic(PROBE_OUT, r + "#END\n", werr))
+   {
+      FLog("probe answered nonce=" + nonce + " find_err=" + IntegerToString(g_find_err) + " in_listing=" + ListIn());
+      FileDelete(PROBE_IN);
+   }
+   else FLogLimited("probewr", "cannot write probe_out.txt err=" + IntegerToString(werr));
 }
 
 int OnInit()
 {
    EnsureFolders();
+   int lh = FileOpen(LOG_FILE, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_SHARE_READ | FILE_SHARE_WRITE);   // start a fresh bridge log
+   if(lh != INVALID_HANDLE) FileClose(lh);
    if(!EventSetMillisecondTimer(PollMilliseconds))
    {
       Print("FEA init FAILED: EventSetMillisecondTimer error ", GetLastError());
       return INIT_FAILED;
    }
    WriteStatus("init");
+   FLog("init version=" + EA_VERSION + " terminal_path=" + TerminalInfoString(TERMINAL_PATH) + " data_path=" + DataPath() +
+        " portable=" + (StringCompare(TerminalInfoString(TERMINAL_PATH), DataPath(), false) == 0 ? "1" : "0") +
+        " in_dir_exists=" + (FileIsExist("bridge\\in\\") ? "1" : "0") + " poll_ms=" + IntegerToString(PollMilliseconds));
    Print("FEA init ok version=", EA_VERSION, " data_path=", DataPath(), " files=", DataPath(), "\\MQL4\\Files symbol=", _Symbol,
          " period=", (int)_Period, " login=", AccountNumber(), " trade_allowed=", IsTradeAllowed());
    return INIT_SUCCEEDED;
@@ -471,6 +676,7 @@ void OnDeinit(const int reason)
 void OnTimer()
 {
    ProcessRequests();
+   ProcessProbe();
    ulong now = GetTickCount();
    if(now - g_last_status >= 1000) { g_last_status = now; WriteStatus("running"); }
 }

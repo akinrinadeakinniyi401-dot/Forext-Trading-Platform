@@ -49,13 +49,70 @@ def _safe_tail(path: Path, limit: int = MAX_COPY) -> bytes:
         return fh.read()
 
 
-def _copy_text(src: Path, dst: Path, secrets: list[str]) -> None:
+def _plain_read(src: Path) -> bytes:
+    return _safe_tail(src)
+
+
+def robust_read(src: Path) -> tuple[Optional[bytes], str]:
+    """Read a log MetaTrader may still hold open. Tries a normal read, then a file copy, then (Windows) the backup-API copy via
+    esentutl. Returns (bytes | None, error text). Never silent: the caller records the outcome in report.json."""
+    errors = []
     try:
-        text = _decode(_safe_tail(src))
-    except OSError:
+        return _plain_read(src), ""
+    except OSError as exc:
+        errors.append(f"read:{type(exc).__name__}")
+    tmpdir = None
+    try:
+        import tempfile
+        tmpdir = Path(tempfile.mkdtemp(prefix="diag_"))
+        dst = tmpdir / "copy.log"
+        try:
+            shutil.copyfile(src, dst)
+            return _safe_tail(dst), ""
+        except OSError as exc:
+            errors.append(f"copy:{type(exc).__name__}")
+        if sys.platform == "win32":
+            try:
+                import subprocess
+                subprocess.run(["esentutl.exe", "/y", str(src), "/d", str(dst), "/o"], capture_output=True, timeout=20)
+                if dst.exists():
+                    return _safe_tail(dst), ""
+                errors.append("esentutl:no output")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"esentutl:{type(exc).__name__}")
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    return None, ", ".join(errors)
+
+
+def _copy_text(src: Path, dst: Path, secrets: list[str], capture: Optional[list] = None) -> None:
+    raw, err = robust_read(src)
+    entry = {"file": src.name, "source": str(src), "bytes": None if raw is None else len(raw), "error": err}
+    if capture is not None:
+        capture.append(entry)
+    if raw is None:
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text(scrub_text(text, secrets), encoding="utf-8")
+    dst.write_text(scrub_text(_decode(raw), secrets), encoding="utf-8")
+
+
+def find_stray_data_folders(max_age_s: float = 3600) -> list[dict[str, str]]:
+    """MetaTrader that ignored /portable keeps its data under %APPDATA%\\MetaQuotes\\Terminal\\<hash>. If our EA wrote a recent
+    bridge/status.txt there, the agent is watching the wrong folder."""
+    out = []
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return out
+    root = Path(appdata) / "MetaQuotes" / "Terminal"
+    try:
+        for f in root.glob("*/MQL*/Files/bridge/status.txt"):
+            age = datetime.now().timestamp() - f.stat().st_mtime
+            if age < max_age_s:
+                out.append({"status_file": str(f), "age_s": f"{age:.0f}"})
+    except OSError:
+        pass
+    return out
 
 
 def sha256(path: Path) -> Optional[str]:
@@ -151,6 +208,7 @@ def archive_failure(terminal, report: dict[str, Any], secrets: list[str], out_ro
     root = Path(terminal.dir)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     bundle = Path(out_root) / f"{stamp}_{terminal.terminal_id[:8]}_{re.sub(r'[^A-Za-z0-9_.-]', '', label)[:40]}"
+    capture: list[dict] = []
     try:
         bundle.mkdir(parents=True, exist_ok=True)
         for sub_name, patterns in (("terminal_journal", ["Logs/*.log", "logs/*.log"]),
@@ -161,7 +219,13 @@ def archive_failure(terminal, report: dict[str, Any], secrets: list[str], out_ro
             for pat in patterns:
                 for f in sorted(root.glob(pat))[:60]:
                     if f.is_file() and f.name.lower() not in NEVER_COPY:
-                        _copy_text(f, bundle / sub_name / f.relative_to(root).as_posix().replace("/", "__"), secrets)
+                        _copy_text(f, bundle / sub_name / f.relative_to(root).as_posix().replace("/", "__"), secrets, capture)
+        for mdir in ("MQL5/Logs", "MQL4/Logs", "MQL5/logs"):
+            d = root / mdir
+            if d.is_dir():
+                (bundle / "mql_logs").mkdir(exist_ok=True)
+                (bundle / "mql_logs" / "directory_listing.txt").write_text(
+                    "\n".join(f"{f.name}  {f.stat().st_size} bytes  {datetime.fromtimestamp(f.stat().st_mtime):%Y-%m-%d %H:%M:%S}" for f in sorted(d.glob("*"))) or "(empty)", encoding="utf-8")
         (bundle / "startup.redacted.ini").write_text(scrub_text(terminal.redacted_config(), secrets), encoding="utf-8")
         for d in ("MQL5/Files/bridge/done", "MQL4/Files/bridge/done"):
             dd = root / d
@@ -170,7 +234,9 @@ def archive_failure(terminal, report: dict[str, Any], secrets: list[str], out_ro
                 (bundle / "bridge" / "done_listing.txt").write_text("\n".join(sorted(x.name for x in dd.iterdir())), encoding="utf-8")
         report = {**report, "terminal_dir": str(root), "bundle": str(bundle), "created_utc": stamp,
                   "servers_dat_sha256": next((sha256(p) for p in root.glob("[Cc]onfig/servers.dat")), None),
-                  "ea_status_file": read_ea_status(root / ("MQL5" if terminal.platform == "MT5" else "MQL4") / "Files")}
+                  "ea_status_file": read_ea_status(root / ("MQL5" if terminal.platform == "MT5" else "MQL4") / "Files"),
+                  "log_capture": capture, "stray_data_folders": find_stray_data_folders(),
+                  "mql_experts_log_captured": any(c["file"].endswith(".log") and "Logs" in c["source"] and "MQL" in c["source"] and c["bytes"] for c in capture)}
         (bundle / "report.json").write_text(scrub_text(json.dumps(report, indent=2, default=str), secrets), encoding="utf-8")
         (bundle / "listing.txt").write_text(scrub_text(_listing(root), secrets), encoding="utf-8")
         leaks = verify_no_secrets(bundle, secrets)

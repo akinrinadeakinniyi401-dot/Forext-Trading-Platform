@@ -8,11 +8,22 @@ import pandas as pd
 
 
 class FakeEA(threading.Thread):
+    """Python model of the EA's bridge behaviour. ``legacy=False`` mirrors mt5/ForexExecutionAgent.mq5 (1.2.0) step by step;
+    ``legacy=True`` mirrors the 1.1.0 behaviour (text-mode EXCLUSIVE open, response named from parsed contents, no name
+    normalisation, no logging). Fault injection reproduces conditions of a real Windows VPS:
+      lock_forever   another process (antivirus/indexer) keeps a handle on every request file: an EXCLUSIVE open fails, a SHARED open works
+      enum_mode      "ok" | "broken" (FileFindFirst returns INVALID_HANDLE) | "prefixed" (FileFindFirst returns 'bridge\\in\\<name>')
+      mute           the EA never services the bridge (but still writes status.txt)
+    The model validates the protocol and the Python bridge; it cannot prove MetaTrader's own file semantics (see docs)."""
+
     def __init__(self, files_dir: Path, login: str, password: str, accept_password: str = None, connected=True,
-                 ea_version: str = "1.1.0", data_path: str = None, chart_symbol: str = "EURUSD", write_status: bool = True, demo: bool = True):
+                 ea_version: str = "1.2.0", data_path: str = None, chart_symbol: str = "EURUSD", write_status: bool = True, demo: bool = True,
+                 legacy: bool = False, enum_mode: str = "ok", lock_forever: bool = False, portable: bool = True, fail_open: bool = False):
         super().__init__(daemon=True)
         self.files_dir = Path(files_dir)
         self.demo = demo
+        self.legacy, self.enum_mode, self.lock_forever, self.portable = legacy, enum_mode, lock_forever, portable
+        self.fail_open = fail_open
         self.ea_version, self.chart_symbol, self.write_status = ea_version, chart_symbol, write_status
         # real MT5 reports the DATA folder (parent of MQL5/Files)
         self.data_path = data_path if data_path is not None else str(self.files_dir.parent.parent)
@@ -28,34 +39,134 @@ class FakeEA(threading.Thread):
         self.mute = False                       # simulate EA hang (no responses)
         self.rates: dict[str, list] = {}
         self.price = 1.1000
+        self.find_err, self.found_count, self.open_fail_total, self.last_open_err, self.last_open_name = 0, 0, 0, 0, ""
+        self.log_lines: list[str] = []
         self._stop = threading.Event()
 
     def stop(self):
         self._stop.set()
 
+    # -- ea log / status (bridge/ea_log.txt, bridge/status.txt)
+    def flog(self, msg):
+        if self.legacy:
+            return
+        self.log_lines.append(msg)
+        with open(self.dir / "ea_log.txt", "ab") as fh:
+            fh.write((time.strftime("%Y.%m.%d %H:%M:%S ") + msg + "\r\n").encode("utf-8"))
+
     def _status(self):
         if self.write_status:
-            (self.dir / "status.txt").write_text(f"ea_version={self.ea_version}\nstate=running\ndata_path={self.data_path}\nsymbol={self.chart_symbol}\n"
-                                                 f"login={self.login}\nconnected={'1' if self.connected else '0'}\ntrade_allowed=1\n")
+            (self.dir / "status.txt").write_text(
+                f"ea_version={self.ea_version}\nstate=running\ndata_path={self.data_path}\nsymbol={self.chart_symbol}\n"
+                f"login={self.login}\nconnected={'1' if self.connected else '0'}\ntrade_allowed=1\nportable={'1' if self.portable else '0'}\n"
+                f"find_err={self.find_err}\nfound_count={self.found_count}\nopen_fail_total={self.open_fail_total}\n")
 
+    # -- filesystem semantics the EA depends on
+    def _open_read(self, path: Path, shared: bool):
+        """FileOpen(... FILE_READ ...). Without FILE_SHARE_* flags the open is exclusive and fails while any other handle exists."""
+        if self.fail_open and path.suffix == ".cmd":
+            return None, 5004
+        if self.lock_forever and not shared:
+            return None, 5004
+        try:
+            return path.read_bytes(), 0
+        except OSError:
+            return None, 5004
+
+    def _find(self, pattern_ext: str):
+        """FileFindFirst/FileFindNext over bridge/in. Returns (names, ok)."""
+        if self.enum_mode == "broken":
+            self.find_err = 4099
+            return [], False
+        names = sorted(f.name for f in (self.dir / "in").glob("*") if f.name.lower().endswith(pattern_ext))
+        if self.enum_mode == "prefixed":
+            names = ["bridge\\in\\" + n for n in names]
+        self.find_err = 0 if names else 4099
+        return names, True
+
+    # -- the polling loop (OnTimer)
     def run(self):
+        if not self.legacy:
+            (self.dir / "ea_log.txt").write_bytes(b"")
+            self.flog(f"init version={self.ea_version} data_path={self.data_path} portable={'1' if self.portable else '0'}")
         self._status()
         last = time.time()
         while not self._stop.is_set():
             if time.time() - last > 0.3:
                 self._status()
                 last = time.time()
-            for f in sorted((self.dir / "in").glob("*.cmd")):
-                if self.mute:
-                    continue
-                try:
-                    req = dict(line.split("=", 1) for line in f.read_text().splitlines() if "=" in line)
-                except OSError:
-                    continue
-                out = self.handle(req)
-                (self.dir / "out" / f"{req['id']}.res").write_text(out + "#END\n")
-                f.unlink()
+            if not self.mute:
+                self.process_requests()
+                if not self.legacy:
+                    self.process_probe()
             time.sleep(0.01)
+
+    def process_requests(self):
+        if self.legacy:
+            names, _ = self._find(".cmd")
+            for name in names:
+                self.handle_legacy(name)
+            return
+        names, _ = self._find(".cmd")
+        names = [n.replace("\\", "/").split("/")[-1] for n in names]               # BaseName(): tolerate a returned path prefix
+        if (self.dir / "in" / "slot_0.cmd").exists() and "slot_0.cmd" not in names:  # FileIsExist(IN_DIR + SLOT_FILE)
+            names.append("slot_0.cmd")
+        self.found_count = len(names)
+        for base in names[:20]:
+            self.handle_request(base)
+
+    def handle_legacy(self, name):
+        """1.1.0: exclusive text open of 'bridge\\in\\' + name (no normalisation); response named from the parsed id; silent on failure."""
+        raw, err = self._open_read(self.dir / "in" / name, shared=False)
+        if raw is None:
+            return
+        req = dict(l.split("=", 1) for l in raw.decode("utf-8", "replace").splitlines() if "=" in l)
+        out = self.handle(req)
+        (self.dir / "out" / f"{req.get('id', '')}.res").write_text(out + "#END\n")
+        try:
+            (self.dir / "in" / name).unlink()
+        except OSError:
+            pass
+
+    def handle_request(self, base):
+        """1.2.0 HandleRequest(): shared binary read, response named from the FILE NAME, atomic write, req_id echo, everything logged."""
+        stem = base[:-4]
+        raw, err = self._open_read(self.dir / "in" / base, shared=True)
+        if raw is None:
+            self.open_fail_total += 1
+            self.last_open_err, self.last_open_name = err, base
+            self.flog(f"cannot open request {base} err={err} (retrying on the next poll)")
+            return
+        text = raw.decode("utf-8-sig", "replace")
+        req = dict(l.rstrip("\r").split("=", 1) for l in text.split("\n") if "=" in l)
+        rid = req.get("id") or stem
+        self.flog(f"request file={base} bytes={len(text)} keys={len(req)} op={req.get('op')} id={rid}")
+        out = self.handle(req)
+        tmp = self.dir / "out" / f"{stem}.res.tmp"
+        tmp.write_bytes((out + f"req_id={rid}\n#END\n").encode("utf-8"))
+        os.replace(tmp, self.dir / "out" / f"{stem}.res")
+        self.flog(f"response written {stem}.res op={req.get('op')}")
+        try:
+            (self.dir / "in" / base).unlink()
+        except OSError:
+            pass
+
+    def process_probe(self):
+        pin = self.dir / "probe_in.txt"
+        if not pin.exists():
+            return
+        raw, err = self._open_read(pin, shared=True)
+        if raw is None:
+            return
+        nonce = dict(l.split("=", 1) for l in raw.decode("utf-8", "replace").splitlines() if "=" in l).get("nonce", "")
+        listing = ",".join(sorted(f.name for f in (self.dir / "in").glob("*"))[:8]) or "(empty)"
+        tmp = self.dir / "probe_out.tmp"
+        tmp.write_bytes((f"status=OK\nnonce={nonce}\nea_version={self.ea_version}\ndata_path={self.data_path}\nfind_handle=-1\n"
+                         f"find_err={self.find_err}\nfound_count={self.found_count}\nopen_fail_total={self.open_fail_total}\n"
+                         f"last_open_err={self.last_open_err}\nlast_open_name={self.last_open_name}\nin_listing={listing}\n#END\n").encode())
+        os.replace(tmp, self.dir / "probe_out.txt")
+        self.flog(f"probe answered nonce={nonce}")
+        pin.unlink()
 
     # -- protocol
     def handle(self, r):
@@ -71,7 +182,7 @@ class FakeEA(threading.Thread):
 
     def op_ping(self, r):
         return (f"status=OK\nlogin={self.login}\nconnected={'1' if self.connected else '0'}\ntrade_allowed=1\nserver=Exness-Trial\n"
-                f"ea_version={self.ea_version}\ndata_path={self.data_path}\nchart_symbol={self.chart_symbol}\n")
+                f"ea_version={self.ea_version}\ndata_path={self.data_path}\nchart_symbol={self.chart_symbol}\nnonce={r.get('nonce', '')}\n")
 
     def op_account(self, r):
         eq = 1000 + sum(p["profit"] for p in self.positions.values())
@@ -141,7 +252,7 @@ class FakeLauncher:
     attach_symbols: None = the EA attaches whatever the startup chart symbol is; a set = it attaches ONLY if [StartUp] Symbol is in the set
     (this reproduces a chart that cannot open because the symbol does not exist on the broker, e.g. EURUSD vs EURUSDm).
     """
-    def __init__(self, accept_password=None, journal_text=None, attach_symbols=None, ea_version="1.1.0", ea_data_path=None,
+    def __init__(self, accept_password=None, journal_text=None, attach_symbols=None, ea_version="1.2.0", ea_data_path=None,
                  exit_code=None, write_status=True, mute=False, **ea_kw):
         self.mute = mute
         self.journal_text = journal_text           # what the "terminal" writes to its journal after launch (UTF-16 like MT5)

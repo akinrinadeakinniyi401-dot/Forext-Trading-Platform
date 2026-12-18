@@ -152,6 +152,8 @@ def _process_terminal(s: Session, server: VpsServer, rep: dict, mcache: MarketCa
         log.info("terminal %s %s -> ACTIVE account=%s server=%s demo=%s | EA handshake: version=%s chart=%s attempt=%s answered_after=%ss data_path=%s",
                  term.id[:8], previous, acct.login_masked, acct.server_name, acct.is_demo, ea.get("version"), ea.get("chart_symbol"),
                  ea.get("attempt"), ea.get("answered_after_s"), ea.get("data_path"))
+        if ea and ea.get("bridge_transport") == "slots":
+            log.warning("terminal %s: bridge is using the SLOT transport (MetaTrader directory enumeration is failing on this VPS)", term.id[:8])
         if ea and ea.get("trade_allowed") is False:
             log.warning("terminal %s: Algo Trading is DISABLED in the terminal; orders would be rejected until it is enabled", term.id[:8])
             notify_admin(s, f"ALGO TRADING DISABLED\n\nTerminal for {acct.login_masked} is connected but Algo Trading is off in MetaTrader; orders will be rejected.",
@@ -195,6 +197,8 @@ _FAIL_TEXT = {
     "ea_not_attached": _INFRA.replace("{what}", "our execution component did not start in the terminal"),
     "ea_bridge_silent": _INFRA.replace("{what}", "our execution component started but could not communicate"),
     "ea_path_mismatch": _INFRA.replace("{what}", "our execution component is using the wrong data folder"),
+    "ea_not_portable": _INFRA.replace("{what}", "the trading terminal is not running in its isolated folder"),
+    "ea_bridge_request_failed": _INFRA.replace("{what}", "our execution component could not read its requests"),
     "ea_version_mismatch": _INFRA.replace("{what}", "our execution component is out of date"),
     "terminal_exited": _INFRA.replace("{what}", "the trading terminal keeps closing"),
     "template_missing": _INFRA.replace("{what}", "no terminal is installed for this broker/platform"),
@@ -203,8 +207,12 @@ _FAIL_TEXT = {
 _ADMIN_HINT = {
     "ea_not_attached": "The terminal started but the Expert Advisor never attached to a chart. Open the diagnostics bundle: mql_logs/ shows whether the EA loaded; "
                        "terminal_journal/ shows login/symbol problems; report.json shows the process session (session 0 = no desktop) and the chart symbols tried.",
-    "ea_bridge_silent": "The EA runs but the agent cannot see its files: compare report.json bridge paths with the EA's data_path in bridge/status.txt.",
+    "ea_bridge_silent": "The EA runs (status.txt updates) but does not answer even the fixed-name probe: it is not reading the folder the agent writes to. Compare report.json bridge paths with "
+                        "the EA's files_path in bridge/status.txt and read bridge/ea_log.txt.",
     "ea_path_mismatch": "The EA writes to a different MetaTrader data folder than the agent watches (terminal not running in portable mode?).",
+    "ea_not_portable": "MetaTrader ignored /portable: its data folder is under %APPDATA%\\MetaQuotes\\Terminal\\<hash>. See report.json stray_data_folders and bridge/status.txt (portable=0).",
+    "ea_bridge_request_failed": "The EA is alive and answers the fixed-name probe but cannot discover/open request files. report.json evidence.bridge_selftest.probe has find_err, found_count, "
+                                "open_fail_total, last_open_err and the in-folder listing; bridge/ea_log.txt shows every attempt with error codes.",
     "ea_version_mismatch": "Re-run scripts\\prepare_terminal_template.ps1 so the template contains the newly compiled EA.",
     "terminal_exited": "Check exit code in report.json and the terminal journal in the bundle.",
     "template_missing": "Run scripts\\prepare_terminal_template.ps1 for this platform/broker.",
@@ -217,7 +225,7 @@ def _auth_failed(s: Session, term: TerminalInstance, acct: TradingAccount, error
                  diag: Optional[dict] = None, diag_path: str = "", attempts: Optional[list] = None) -> None:
     user = s.get(User, acct.user_id)
     server = acct.server_name or "?"
-    lines = [str(x)[:220] for x in (diag or {}).get("lines", [])][:10]
+    lines = [str(x)[:240] for x in (diag or {}).get("lines", [])][-12:]       # the NEWEST evidence (bridge log, self-test verdict) matters most
     tried = [f"attempt {a.get('attempt')}: chart={a.get('chart_symbol')} -> {a.get('outcome')}" for a in (attempts or [])][:6]
     log.warning("LOGIN FAILED terminal=%s platform=%s account=%s requested_server=%s class=%s detail=%s attempts=%s journal=%s bundle=%s",
                 term.id[:8], acct.platform, acct.login_masked, server, error_class, error[:120], tried, " | ".join(lines), diag_path)
@@ -229,7 +237,7 @@ def _auth_failed(s: Session, term: TerminalInstance, acct: TradingAccount, error
            "ACCOUNT CONNECTION FAILED\n\n" + _FAIL_TEXT.get(error_class, _FAIL_TEXT["no_result"]).format(server=server) +
            "\n\nYour saved credentials were deleted.", [[{"text": "Try again", "callback_data": "lnk:new"}]])
     notify_admin(s, f"LOGIN FAILED (diagnostics)\n\nPlatform: {acct.platform}\nAccount: {acct.login_masked}\nServer requested: {server}\n"
-                    f"Cause: {error_class}\nDetail: {error[:160]}\n" + ("Attempts:\n" + "\n".join(tried) + "\n" if tried else "") +
+                    f"Cause: {error_class}\nDetail: {error[:500]}\n" + ("Attempts:\n" + "\n".join(tried) + "\n" if tried else "") +
                     (f"VPS diagnostics bundle (no credentials): {diag_path}\n" if diag_path else "") +
                     "Evidence:\n" + ("\n".join(lines) or "(none captured)") +
                     (f"\n\n{_ADMIN_HINT[error_class]}" if error_class in _ADMIN_HINT else ""),

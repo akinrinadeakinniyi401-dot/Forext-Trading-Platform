@@ -144,15 +144,24 @@ class TerminalInstance:
         poll = getattr(self._proc, "poll", None)
         return poll() is None if poll else True
 
-    def stop(self, wipe: bool = False) -> None:
+    def stop(self, wipe: bool = False, graceful: bool = False) -> None:
+        """Stop the terminal. graceful=True first asks MetaTrader to close (WM_CLOSE) so it flushes its journal and Experts logs,
+        and only force-kills if it has not exited after a few seconds."""
         if self._proc is not None:
             self.exit_code()
             try:
-                self._proc.terminate()
-                try:
-                    self._proc.wait(timeout=10)
-                except Exception:  # noqa: BLE001
-                    self._proc.kill()
+                if graceful and sys.platform == "win32" and self.pid:
+                    try:
+                        subprocess.run(["taskkill", "/PID", str(self.pid)], capture_output=True, timeout=5)   # no /F: sends WM_CLOSE
+                        self._proc.wait(timeout=10)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if getattr(self._proc, "poll", lambda: None)() is None:
+                    self._proc.terminate()
+                    try:
+                        self._proc.wait(timeout=10)
+                    except Exception:  # noqa: BLE001
+                        self._proc.kill()
             except Exception:  # noqa: BLE001
                 pass
             self._proc = None

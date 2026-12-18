@@ -129,7 +129,7 @@ def test_ea_data_folder_mismatch_is_detected_by_the_handshake(env):
 
 def test_stale_compiled_ea_is_rejected(env):
     tc, sid, agent, launcher, tmp = env
-    launcher.ea_version = "1.0.0"
+    launcher.ea_version = "1.1.0"
     acct_id, term_id = link_account(sid, password=PASSWORD)
     assert wait_for(lambda: status(acct_id) == "REVOKED", agent, 40)
     admin = next(t for t in jobs() if "LOGIN FAILED (diagnostics)" in t)
